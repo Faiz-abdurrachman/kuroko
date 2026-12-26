@@ -450,6 +450,7 @@ pub async fn run_action(
                 }
                 "Hapus prompt".to_owned()
             } else {
+                let is_term = is_terminal_class(&win.class);
                 let chord = match key {
                     "Return" | "Enter" => ", Return",
                     "Escape" => ", Escape",
@@ -462,6 +463,20 @@ pub async fn run_action(
                     "ctrl_c" => "CTRL, C",
                     "ctrl_z" => "CTRL, Z",
                     "ctrl_shift_z" => "CTRL SHIFT, Z",
+                    "ctrl_t" => {
+                        if is_term {
+                            "CTRL SHIFT, T"
+                        } else {
+                            "CTRL, T"
+                        }
+                    }
+                    "ctrl_w" => {
+                        if is_term {
+                            "CTRL SHIFT, W"
+                        } else {
+                            "CTRL, W"
+                        }
+                    }
                     "alt_backspace" => "ALT, BackSpace",
                     other => {
                         return Err(AppError::BadRequest(format!("Unsupported key: {other}")));

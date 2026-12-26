@@ -75,7 +75,7 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 - When the input box is empty, the Send button turns into **`↵`** so you can press real `Enter` with one tap.
 - Toggle **`⌘`** to reveal or hide the shortcut rail:
   - Fast editing: `⌫` (hold-to-repeat Backspace), `Alt+⌫` (hold-to-repeat word delete), `Clr` (clears current prompt: `Ctrl+E` + `Ctrl+U` in terminal, `Ctrl+A` + `BackSpace` in GUI), `^Z` (Undo), `^⇧Z` (Redo).
-  - Hyprland & agent actions: `Sup+T`, `Sup+A`, `Ctrl+Alt`, `ESC`, `^C`, `Sup+F`, `Alt+Tab`, `Sup+Q`.
+  - Window, tab & agent actions: `Sup+Q` (close window), `^W` (close tab), `^T` (new tab), `Sup+T`, `Sup+A`, `Ctrl+Alt`, `ESC`, `^C`, `Sup+F`, `Alt+Tab`.
 - Live Hyprland workspace strip (`‹ 1 2 3 + ›`) synced directly from `hyprctl workspaces -j`.
 
 ### 4. Auto-Syncing `tmux` Terminal Tab (`Term`)

@@ -87,9 +87,11 @@ async fn main() -> Result<()> {
     let state = AppState::new(cfg.clone(), cfg_path.clone());
     let router = build_router(state.clone());
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed binding {addr}"))?;
+    let listener = NoDelayListener(
+        TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed binding {addr}"))?,
+    );
 
     let ts = query_tailscale().await;
     info!("Kuroko listening on http://{addr}");
@@ -112,6 +114,23 @@ async fn main() -> Result<()> {
         .context("server exited with error")?;
 
     Ok(())
+}
+
+struct NoDelayListener(TcpListener);
+
+impl axum::serve::Listener for NoDelayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let _ = stream.set_nodelay(true);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 async fn shutdown_signal() {

@@ -532,6 +532,63 @@ export function createScreenPanel(opts: {
     // Collapsible Hyprland shortcut drawer (hidden by default)
     const scBar = document.createElement('div');
     scBar.className = 'quick-keys hidden';
+
+    // Collapsible Super+Shift+N move-window picker (hidden by default)
+    const moveBar = document.createElement('div');
+    moveBar.className = 'quick-keys move-keys hidden';
+
+    const renderMoveBar = () => {
+      moveBar.innerHTML = '';
+
+      const tag = document.createElement('span');
+      tag.className = 'qkey-label';
+      tag.textContent = 'Sup+⇧';
+      moveBar.appendChild(tag);
+
+      const moveBtn = (
+        label: string,
+        action: string,
+        arg?: string,
+        toastMsg?: string,
+        extraClass = '',
+      ) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `qkey${extraClass ? ` ${extraClass}` : ''}`;
+        b.textContent = label;
+        b.addEventListener('click', () => {
+          moveBar.classList.add('hidden');
+          void dispatchHypr(action, arg).then(() => {
+            showToast(toastMsg || label);
+          });
+        });
+        moveBar.appendChild(b);
+      };
+
+      moveBtn('‹', 'move_ws_prev', undefined, 'Pindah jendela → kiri', 'num');
+      for (let n = 1; n <= 10; n += 1) {
+        moveBtn(
+          String(n),
+          'move_ws_goto',
+          String(n),
+          `Sup+⇧+${n} → Layar ${n}`,
+          n === activeWs ? 'num active' : 'num',
+        );
+      }
+      moveBtn('+', 'move_ws_empty', undefined, 'Pindah jendela → layar baru', 'num');
+      moveBtn('›', 'move_ws_next', undefined, 'Pindah jendela → kanan', 'num');
+
+      const closeMove = document.createElement('button');
+      closeMove.type = 'button';
+      closeMove.className = 'qkey num';
+      closeMove.textContent = '×';
+      closeMove.addEventListener('click', () => {
+        moveBar.classList.add('hidden');
+        scBar.classList.remove('hidden');
+      });
+      moveBar.appendChild(closeMove);
+    };
+
     const scItems: Array<{
       label: string;
       action?: string;
@@ -540,6 +597,7 @@ export function createScreenPanel(opts: {
       fallback?: string;
       repeat?: boolean;
       danger?: boolean;
+      openMove?: boolean;
     }> = [
       { label: '⌫', keysym: 0xff08, code: 'Backspace', fallback: 'BackSpace', repeat: true },
       { label: 'Alt+⌫', action: 'send_key', fallback: 'alt_backspace', repeat: true },
@@ -549,6 +607,7 @@ export function createScreenPanel(opts: {
       { label: 'Sup+Q', action: 'close_window', danger: true },
       { label: '^W', action: 'send_key', fallback: 'ctrl_w', danger: true },
       { label: '^T', action: 'send_key', fallback: 'ctrl_t' },
+      { label: 'Sup+⇧', openMove: true },
       { label: 'Sup+T', action: 'open_terminal' },
       { label: 'Sup+A', action: 'app_launcher' },
       { label: 'Ctrl+Alt', action: 'agy_voice' },
@@ -564,6 +623,12 @@ export function createScreenPanel(opts: {
       b.textContent = item.label;
 
       const fire = (silent = false) => {
+        if (item.openMove) {
+          renderMoveBar();
+          scBar.classList.add('hidden');
+          moveBar.classList.remove('hidden');
+          return;
+        }
         if (item.keysym && item.code) {
           sendVncKey(item.keysym, item.code, item.fallback || item.code);
           if (!silent) showToast(item.label);
@@ -614,7 +679,7 @@ export function createScreenPanel(opts: {
     closeSc.textContent = '×';
     closeSc.addEventListener('click', () => scBar.classList.add('hidden'));
     scBar.appendChild(closeSc);
-    container.appendChild(scBar);
+    container.append(scBar, moveBar);
 
     // Compact Workspace + 1-thumb Scroll row: [▲] [▼]  [‹ 2 3 + ›]  [⌘]
     const wsRow = document.createElement('div');
@@ -642,7 +707,14 @@ export function createScreenPanel(opts: {
     scToggleBtn.className = 'btn sm';
     scToggleBtn.textContent = '⌘';
     scToggleBtn.title = 'Shortcut Hyprland';
-    scToggleBtn.addEventListener('click', () => scBar.classList.toggle('hidden'));
+    scToggleBtn.addEventListener('click', () => {
+      if (!moveBar.classList.contains('hidden')) {
+        moveBar.classList.add('hidden');
+        scBar.classList.add('hidden');
+      } else {
+        scBar.classList.toggle('hidden');
+      }
+    });
 
     wsRow.append(scrollUpBtn, scrollDownBtn, wsStripEl, scToggleBtn);
     container.appendChild(wsRow);

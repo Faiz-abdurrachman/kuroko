@@ -114,7 +114,14 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
       : { type: 'hypr', action: 'open_terminal' };
   }
 
-  // 4. Move active window to workspace left/right
+  // 4. Move active window to workspace (number, empty, left, right)
+  if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(t)) {
+    const num = extractWorkspaceNumber(t);
+    if (num) return { type: 'hypr', action: 'move_ws_goto', arg: num };
+  }
+  if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(kosong|baru|empty)/.test(t)) {
+    return { type: 'hypr', action: 'move_ws_empty' };
+  }
   if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(kanan|next)/.test(t)) {
     return { type: 'hypr', action: 'move_ws_next' };
   }
@@ -123,7 +130,7 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
   }
 
   // 5. Switch Hyprland workspace by number ("layar 2", "screen tiga", "pindah ke 3")
-  if (/(layar|screen|workspace|desktop|pindah)\s+(ke\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five)\b/.test(t)) {
+  if (/(layar|screen|workspace|desktop|pindah)\s+(ke\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(t)) {
     const num = extractWorkspaceNumber(t);
     if (num) return { type: 'hypr', action: 'ws_goto', arg: num };
   }

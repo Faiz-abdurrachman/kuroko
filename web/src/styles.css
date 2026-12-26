@@ -411,6 +411,27 @@ body.kbd-open .mic-btn {
   color: #fca5a5;
 }
 
+.qkey.num {
+  min-width: 34px;
+  padding: 0 8px;
+}
+
+.qkey.active {
+  background: var(--text);
+  color: var(--ink-on-light);
+  border-color: transparent;
+}
+
+.qkey-label {
+  flex-shrink: 0;
+  padding: 0 6px 0 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
 .prompt-bar {
   flex-shrink: 0;
   display: flex;

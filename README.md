@@ -60,10 +60,11 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 | **1-finger tap** | Left click at current cursor position |
 | **Double-tap & hold** | Left-button click-and-drag |
 | **2-finger tap** | Right click |
-| **2-finger vertical slide** | Scroll up / down (axis-locked separately from pinch) |
+| **2-finger vertical slide** | Smooth kinetic scroll up / down with inertia (axis-locked separately from pinch) |
+| **Left-edge scroll rail** | Slim 1-thumb vertical glide strip with gentle inertia for effortless single-hand scrolling |
 | **2-finger pinch** | Smooth zoom (`1.0×` – `3.2×`) + pan |
 | **`🔍` Camera HUD** | Hidden-by-default floating toolbar: step zoom (`−` / `+` / `1.0× ↺`), 1-tap **Snap Left / Right** (`◧` / `◨`) for split windows, **1-finger Pan mode** toggle, and a **60fps mini analog thumbstick** (orientation-aware in `force-landscape`) |
-| **`▲` / `▼` buttons** | One-thumb scroll pulses while holding the phone |
+| **`▲` / `▼` buttons** | Tap for single step or press-and-hold for smooth accelerating scroll |
 
 ### 2. Phone Microphone → PipeWire Virtual Mic (`🎙`)
 - Tap the mic button on the Screen dock to stream your phone's microphone over encrypted WSS as 16 kHz mono signed-16-bit PCM directly into an isolated PipeWire `Audio/Source/Virtual` node (`kuroko_mic`).

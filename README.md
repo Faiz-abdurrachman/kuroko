@@ -61,7 +61,8 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 | **Double-tap & hold** | Left-button click-and-drag |
 | **2-finger tap** | Right click |
 | **2-finger vertical slide** | Scroll up / down (axis-locked separately from pinch) |
-| **2-finger pinch** | Smooth zoom (`1.0×` – `3.2×`) + pan, with one-tap reset badge (`2.0× ↺`) |
+| **2-finger pinch** | Smooth zoom (`1.0×` – `3.2×`) + pan |
+| **`🔍` Camera HUD** | Hidden-by-default floating toolbar: step zoom (`−` / `+` / `1.0× ↺`), 1-tap **Snap Left / Right** (`◧` / `◨`) for split windows, **1-finger Pan mode** toggle, and a **60fps mini analog thumbstick** (orientation-aware in `force-landscape`) |
 | **`▲` / `▼` buttons** | One-thumb scroll pulses while holding the phone |
 
 ### 2. Phone Microphone → PipeWire Virtual Mic (`🎙`)

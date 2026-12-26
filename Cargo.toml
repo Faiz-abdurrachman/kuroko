@@ -1,0 +1,39 @@
+[package]
+name = "kuroko"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "Invisible stagehand for your Arch Linux + Hyprland desktop — control screen, virtual PipeWire mic, and tmux terminals from your phone"
+repository = "https://github.com/Faiz-abdurrachman/kuroko"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+hmac = "0.12"
+http = "1"
+mime_guess = "2"
+portable-pty = "0.9"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+sysinfo = "0.34"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

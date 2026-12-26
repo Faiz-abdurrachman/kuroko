@@ -473,6 +473,8 @@ pub async fn run_action(
                     "Tab" => ", Tab",
                     "Up" => ", Up",
                     "Down" => ", Down",
+                    "Left" => ", Left",
+                    "Right" => ", Right",
                     "Prior" | "PageUp" => ", Prior",
                     "Next" | "PageDown" => ", Next",
                     "ctrl_c" => "CTRL, C",

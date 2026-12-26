@@ -864,6 +864,64 @@ body.kbd-open .mic-btn {
   will-change: transform;
 }
 
+/* Slim 1-Thumb Left-Edge Scroll Rail */
+.scroll-rail {
+  position: absolute;
+  left: 0;
+  top: 10%;
+  bottom: 10%;
+  width: 26px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-left: 5px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: ns-resize;
+}
+
+.scroll-rail-track {
+  position: relative;
+  width: 4px;
+  height: 100%;
+  max-height: 220px;
+  border-radius: 999px;
+  background: rgba(238, 241, 246, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, width 0.14s ease;
+}
+
+.scroll-rail.active .scroll-rail-track {
+  width: 6px;
+  background: rgba(238, 241, 246, 0.24);
+}
+
+.scroll-rail-thumb {
+  width: 6px;
+  height: 44px;
+  border-radius: 999px;
+  background: rgba(238, 241, 246, 0.42);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background 0.12s ease, width 0.12s ease;
+  will-change: transform;
+}
+
+.scroll-rail.active .scroll-rail-thumb {
+  width: 8px;
+  background: rgba(238, 241, 246, 0.94);
+  transition: background 0.1s ease, width 0.1s ease;
+}
+
+.btn.active-scroll {
+  background: var(--surface-3);
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
 .vnc-overlay {
   position: absolute;
   inset: 0;

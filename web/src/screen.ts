@@ -3,6 +3,7 @@ import { api, showToast, wsUrl } from './api';
 import { CameraHudController, createCameraHud } from './cam_hud';
 import { createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createVirtualMicStreamer } from './mic_stream';
+import { createSmoothScroller, SmoothScroller } from './scroll_ctrl';
 import { MIC_SVG, STOP_SVG } from './voice';
 
 const KBD_SVG =
@@ -55,6 +56,7 @@ export function createScreenPanel(opts: {
   let overlayTextEl: HTMLElement | null = null;
   let wsStripEl: HTMLElement | null = null;
   let camHud: CameraHudController | null = null;
+  let scroller: SmoothScroller | null = null;
   let micBtnEl: HTMLButtonElement | null = null;
   let typeInputEl: HTMLInputElement | null = null;
   let laptopKbd: LaptopKeyboardController | null = null;
@@ -86,6 +88,16 @@ export function createScreenPanel(opts: {
     cursorY = Math.max(0, Math.min(fbH - 1, y));
     const scale = rfb._display?._scale || 1;
     rfb._sendMouse(Math.round(cursorX * scale), Math.round(cursorY * scale), mask);
+  }
+
+  // Immediate RFB button 0 -> 1 -> 0 transition (mirrors noVNC _handleWheel) so rapid scroll ticks never collide or drop
+  function emitWheelTick(up: boolean): void {
+    if (!rfb) {
+      void dispatchHypr('send_key', up ? 'Prior' : 'Next');
+      return;
+    }
+    sendPointer(cursorX, cursorY, up ? 0x8 : 0x10);
+    sendPointer(cursorX, cursorY, 0x0);
   }
 
   function computePanBounds(targetZoom: number): { maxPanX: number; maxPanY: number } {
@@ -190,22 +202,17 @@ export function createScreenPanel(opts: {
     let twoLastMidX = 0;
     let twoLastMidY = 0;
     let twoMoved = 0;
-    let scrollAccum = 0;
+    let twoScrollReleased = false;
     let twoMode: 'undecided' | 'scroll' | 'pinch' = 'undecided';
 
     const touchDist = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-
-    function pulseWheel(up: boolean): void {
-      const mask = up ? 0x8 : 0x10;
-      sendPointer(cursorX, cursorY, mask);
-      window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 16);
-    }
 
     layer.addEventListener(
       'touchstart',
       (e) => {
         if (!rfb) return;
         e.preventDefault();
+        scroller?.cancel();
 
         if (e.touches.length === 1) {
           const t = e.touches[0];
@@ -239,7 +246,7 @@ export function createScreenPanel(opts: {
           twoLastMidX = twoStartMidX;
           twoLastMidY = twoStartMidY;
           twoMoved = 0;
-          scrollAccum = 0;
+          twoScrollReleased = false;
           twoMode = 'undecided';
         }
       },
@@ -297,7 +304,7 @@ export function createScreenPanel(opts: {
           if (twoMode === 'undecided') {
             const pinchDelta = Math.abs(dist - twoStartDist);
             const parallelDelta = Math.hypot(midX - twoStartMidX, midY - twoStartMidY);
-            if (Math.max(pinchDelta, parallelDelta) > 12) {
+            if (Math.max(pinchDelta, parallelDelta) > 9) {
               if (pinchDelta > parallelDelta * 1.15 && pinchDelta > 18) {
                 twoMode = 'pinch';
               } else {
@@ -314,17 +321,8 @@ export function createScreenPanel(opts: {
             panY += mdy;
             applyZoomTransform();
           } else if (twoMode === 'scroll') {
-            // Natural touch scroll: drag down -> scroll up (0x8), drag up -> scroll down (0x10)
-            scrollAccum += mdy;
-            const step = 12;
-            while (scrollAccum >= step) {
-              scrollAccum -= step;
-              pulseWheel(true);
-            }
-            while (scrollAccum <= -step) {
-              scrollAccum += step;
-              pulseWheel(false);
-            }
+            // Natural smooth touch scroll with kinetic inertia
+            scroller?.feedGestureDelta(mdy);
             // If zoomed in, also gently pan horizontally when swiping sideways with 2 fingers
             if (zoom > 1.05 && Math.abs(mdx) > Math.abs(mdy) * 1.2) {
               panX += mdx;
@@ -359,18 +357,31 @@ export function createScreenPanel(opts: {
           return;
         }
 
-        if (mode === 'two' && e.touches.length === 0) {
-          const twoElapsed = Date.now() - twoStartTime;
-          if (twoMode === 'undecided' && twoElapsed < 250 && twoMoved < 14) {
-            sendPointer(cursorX, cursorY, 0x4);
-            window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 40);
+        if (mode === 'two') {
+          if (twoMode === 'scroll' && e.touches.length < 2 && !twoScrollReleased) {
+            twoScrollReleased = true;
+            scroller?.releaseGestureMomentum();
           }
-          mode = 'none';
-          twoMode = 'undecided';
+          if (e.touches.length === 0) {
+            const twoElapsed = Date.now() - twoStartTime;
+            if (twoMode === 'undecided' && twoElapsed < 250 && twoMoved < 14) {
+              sendPointer(cursorX, cursorY, 0x4);
+              window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 40);
+            }
+            mode = 'none';
+            twoMode = 'undecided';
+          }
         }
       },
       { passive: false },
     );
+
+    layer.addEventListener('touchcancel', () => {
+      scroller?.cancel();
+      if (mode === 'drag') sendPointer(cursorX, cursorY, 0x0);
+      mode = 'none';
+      twoMode = 'undecided';
+    });
 
     // Desktop mouse fallback when testing from a laptop browser
     layer.addEventListener('mousedown', (e) => {
@@ -457,6 +468,7 @@ export function createScreenPanel(opts: {
 
   function disconnect(): void {
     virtualMic.stop();
+    scroller?.cancel();
     closeLaptopKbdFn?.();
     camHud?.close();
     if (rfb) {
@@ -529,20 +541,6 @@ export function createScreenPanel(opts: {
     }
   }
 
-  function scrollScreen(up: boolean, steps = 4): void {
-    if (!rfb) {
-      void dispatchHypr('send_key', up ? 'Prior' : 'Next');
-      return;
-    }
-    const mask = up ? 0x8 : 0x10;
-    for (let i = 0; i < steps; i += 1) {
-      window.setTimeout(() => {
-        sendPointer(cursorX, cursorY, mask);
-        window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 16);
-      }, i * 32);
-    }
-  }
-
   async function sendTextToScreen(sendBtn?: HTMLButtonElement): Promise<void> {
     if (!typeInputEl) return;
     const text = typeInputEl.value.trim();
@@ -577,6 +575,11 @@ export function createScreenPanel(opts: {
     hostEl.className = 'vnc-canvas-host';
     stage.appendChild(hostEl);
 
+    scroller = createSmoothScroller({
+      emitTick: emitWheelTick,
+      mapDelta,
+    });
+
     // Pro Trackpad + Pinch-Zoom touch layer over live VNC stream
     touchLayerEl = document.createElement('div');
     touchLayerEl.className = 'touch-layer';
@@ -594,7 +597,7 @@ export function createScreenPanel(opts: {
         if (panMode) setPanMode(false);
       },
     });
-    stage.append(camHud.topEl, camHud.stickEl);
+    stage.append(scroller.railEl, camHud.topEl, camHud.stickEl);
 
     overlayEl = document.createElement('div');
     overlayEl.className = 'vnc-overlay';
@@ -833,15 +836,15 @@ export function createScreenPanel(opts: {
     scrollUpBtn.type = 'button';
     scrollUpBtn.className = 'btn sm';
     scrollUpBtn.textContent = '▲';
-    scrollUpBtn.title = 'Scroll atas';
-    scrollUpBtn.addEventListener('click', () => scrollScreen(true));
+    scrollUpBtn.title = 'Tap / tahan untuk scroll atas';
+    scroller.bindHoldButton(scrollUpBtn, true);
 
     const scrollDownBtn = document.createElement('button');
     scrollDownBtn.type = 'button';
     scrollDownBtn.className = 'btn sm';
     scrollDownBtn.textContent = '▼';
-    scrollDownBtn.title = 'Scroll bawah';
-    scrollDownBtn.addEventListener('click', () => scrollScreen(false));
+    scrollDownBtn.title = 'Tap / tahan untuk scroll bawah';
+    scroller.bindHoldButton(scrollDownBtn, false);
 
     wsStripEl = document.createElement('div');
     wsStripEl.className = 'ws-strip';

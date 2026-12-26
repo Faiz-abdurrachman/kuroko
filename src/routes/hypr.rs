@@ -267,6 +267,21 @@ pub async fn run_action(
             run_hyprctl(&["dispatch", "movetoworkspace", "r-1"]).await?;
             "Pindah jendela → kiri".to_owned()
         }
+        "move_ws_goto" => {
+            let num: i32 = payload
+                .arg
+                .as_deref()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|&n| (1..=10).contains(&n))
+                .ok_or_else(|| AppError::BadRequest("Workspace must be 1..10".to_owned()))?;
+            let arg = num.to_string();
+            run_hyprctl(&["dispatch", "movetoworkspace", &arg]).await?;
+            format!("Pindah jendela → {num}")
+        }
+        "move_ws_empty" => {
+            run_hyprctl(&["dispatch", "movetoworkspace", "empty"]).await?;
+            "Pindah jendela → baru".to_owned()
+        }
         "focus_left" => {
             run_hyprctl(&["dispatch", "movefocus", "l"]).await?;
             "Fokus kiri".to_owned()

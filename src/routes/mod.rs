@@ -75,9 +75,19 @@ async fn serve_embedded_asset(uri: Uri) -> Response {
 
     if let Some(file) = WebAssets::get(path) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
+        let cache = if path == "index.html" {
+            "no-cache, no-store, must-revalidate"
+        } else if path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, mime.as_ref())],
+            [
+                (header::CONTENT_TYPE, mime.as_ref()),
+                (header::CACHE_CONTROL, cache),
+            ],
             file.data,
         )
             .into_response();
@@ -89,7 +99,10 @@ async fn serve_embedded_asset(uri: Uri) -> Response {
     {
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+            ],
             index.data,
         )
             .into_response();

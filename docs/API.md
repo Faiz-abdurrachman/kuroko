@@ -73,7 +73,7 @@ Execute a Hyprland workspace, window, shortcut, clipboard-paste, or live-bind ac
   - **Audio & Lock**: `vol_up`, `vol_down`, `vol_mute`, `lock`, `agy_voice`
   - **Text & Key Chords**:
     - `type_text` (`arg`: text copied via `wl-copy` and pasted with `Ctrl+Shift+V` in terminals or `Ctrl+V` in GUI apps)
-    - `send_key` (`arg`: `Return`, `Escape`, `BackSpace`, `Tab`, `Up`, `Down`, `Prior`, `Next`, `ctrl_c`, `ctrl_z`, `ctrl_shift_z`, `ctrl_t` [terminal-aware `Ctrl+Shift+T` / `Ctrl+T`], `ctrl_w` [terminal-aware `Ctrl+Shift+W` / `Ctrl+W`], `alt_backspace`, `clear_prompt`)
+    - `send_key` (`arg`: `Return`, `Escape`, `BackSpace`, `Tab`, `Up`, `Down`, `Left`, `Right`, `Prior`, `Next`, `ctrl_c`, `ctrl_z`, `ctrl_shift_z`, `ctrl_t` [terminal-aware `Ctrl+Shift+T` / `Ctrl+T`], `ctrl_w` [terminal-aware `Ctrl+Shift+W` / `Ctrl+W`], `alt_backspace`, `clear_prompt`)
   - **Fuzzy Live-Bind Search**: `match_bind` (`arg`: voice query matched against live `hyprctl binds -j` descriptions)
 - **Response**:
   ```json

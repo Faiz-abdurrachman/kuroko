@@ -74,8 +74,9 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 - Type into the compact Screen prompt bar and hit **Send** to inject text via `wl-copy` + `hyprctl dispatch sendshortcut` (`Ctrl+Shift+V` for terminal classes like `kitty`/`alacritty`/`foot`/`wezterm`/`ghostty`, `Ctrl+V` for GUI apps) followed by a real Wayland `Enter` keystroke via `wayvnc`'s virtual keyboard.
 - When the input box is empty, the Send button turns into **`↵`** so you can press real `Enter` with one tap.
 - Toggle **`⌘`** to reveal or hide the shortcut rail:
-  - Fast editing: `⌫` (hold-to-repeat Backspace), `Alt+⌫` (hold-to-repeat word delete), `Clr` (clears current prompt: `Ctrl+E` + `Ctrl+U` in terminal, `Ctrl+A` + `BackSpace` in GUI), `^Z` (Undo), `^⇧Z` (Redo).
+  - Fast editing & navigation: `⌫` (hold-to-repeat Backspace), `Alt+⌫` (hold-to-repeat word delete), `Clr` (clears current prompt: `Ctrl+E` + `Ctrl+U` in terminal, `Ctrl+A` + `BackSpace` in GUI), `←` `↑` `↓` `→` (hold-to-repeat arrows), `^Z` (Undo), `^⇧Z` (Redo).
   - Window, tab & agent actions: `Sup+Q` (close window), `^W` (close tab), `^T` (new tab), `Sup+⇧` (move active window to workspace `1–10`, `+`, `‹`, `›`), `Sup+T`, `Sup+A`, `Ctrl+Alt`, `ESC`, `^C`, `Sup+F`, `Alt+Tab`.
+- Dedicated **Full Laptop Keyboard (`⌨`)** (hidden by default): expands a compact ANSI laptop keyboard with sticky one-shot modifiers (`Ctrl`, `Shift`, `Alt`, `Super`), `CapsLock`, scrollable `F1–F12` + `Home`/`End`/`PgUp`/`PgDn`/`Ins`/`PrtSc`, full symbols, and an inverted-T arrow cluster wired directly to Wayland's virtual keyboard via `noVNC`.
 - Live Hyprland workspace strip (`‹ 1 2 3 + ›`) synced directly from `hyprctl workspaces -j`.
 
 ### 4. Auto-Syncing `tmux` Terminal Tab (`Term`)

@@ -27,6 +27,29 @@ pub enum DisplayPreset {
     Portrait,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamQuality {
+    Eco,
+    #[default]
+    Smooth,
+    Sharp,
+    Compat,
+}
+
+impl StreamQuality {
+    pub const fn use_gpu(self) -> bool {
+        !matches!(self, Self::Compat)
+    }
+
+    pub const fn max_fps(self) -> u32 {
+        match self {
+            Self::Smooth | Self::Sharp => 60,
+            Self::Eco | Self::Compat => 30,
+        }
+    }
+}
+
 /// Tracks an active Tailscale-bound TCP port forwarder for previewing localhost dev servers.
 pub struct PortBridge {
     pub bridge_port: u16,
@@ -46,8 +69,10 @@ pub struct AppState {
     pub telegram: RwLock<TelegramConfig>,
     pub rate_limiter: SharedRateLimiter,
     pub vnc_child: Mutex<Option<Child>>,
+    pub vnc_gpu_active: RwLock<bool>,
     pub display_mode: RwLock<DisplayMode>,
     pub display_preset: RwLock<DisplayPreset>,
+    pub stream_quality: RwLock<StreamQuality>,
     pub port_bridges: Mutex<HashMap<u16, PortBridge>>,
     pub http_client: reqwest::Client,
     pub shutdown: CancellationToken,
@@ -71,8 +96,10 @@ impl AppState {
             telegram: RwLock::new(telegram),
             rate_limiter: Mutex::new(Default::default()),
             vnc_child: Mutex::new(None),
+            vnc_gpu_active: RwLock::new(false),
             display_mode: RwLock::new(DisplayMode::Mirror),
             display_preset: RwLock::new(DisplayPreset::Hd),
+            stream_quality: RwLock::new(StreamQuality::Smooth),
             port_bridges: Mutex::new(HashMap::new()),
             http_client,
             shutdown: CancellationToken::new(),

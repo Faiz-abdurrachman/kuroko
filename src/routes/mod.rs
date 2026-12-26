@@ -32,6 +32,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vnc/status", get(vnc::vnc_status))
         .route("/api/vnc/start", post(vnc::vnc_start))
         .route("/api/vnc/stop", post(vnc::vnc_stop))
+        .route("/api/vnc/mode", post(vnc::vnc_set_mode))
         .route("/ws/vnc", get(vnc::ws_vnc))
         .route("/ws/mic", get(mic::ws_mic))
         .route("/api/hypr/state", get(hypr::get_state))

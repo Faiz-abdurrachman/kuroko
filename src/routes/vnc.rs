@@ -8,7 +8,7 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -17,33 +17,140 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::{env_detect::detect_wayland_env, error::AppError, state::AppState};
+use crate::{
+    env_detect::detect_wayland_env,
+    error::AppError,
+    routes::hypr::{
+        find_virtual_monitor, pick_initial_phone_workspace, pick_primary_monitor, read_monitors,
+        run_hyprctl, switch_phone_workspace,
+    },
+    state::{AppState, DisplayMode, DisplayPreset, VIRTUAL_OUTPUT_NAME},
+};
 
 #[derive(Debug, Serialize)]
 pub struct VncStatus {
     pub running: bool,
     pub port: u16,
+    pub mode: DisplayMode,
+    pub preset: DisplayPreset,
+    pub output: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetModePayload {
+    pub mode: DisplayMode,
+    pub preset: Option<DisplayPreset>,
 }
 
 async fn is_vnc_port_open(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).await.is_ok()
 }
 
-pub async fn vnc_status(State(state): State<Arc<AppState>>) -> Json<VncStatus> {
-    let port = state.config.vnc_port;
-    let running = is_vnc_port_open(port).await;
-    Json(VncStatus { running, port })
+fn preset_dimensions(preset: DisplayPreset, primary_w: u32, primary_h: u32) -> (u32, u32) {
+    match preset {
+        DisplayPreset::Hd => (1280, 720),
+        DisplayPreset::Laptop => {
+            if primary_w >= 640 && primary_h >= 480 {
+                (primary_w, primary_h)
+            } else {
+                (1366, 768)
+            }
+        }
+        DisplayPreset::Portrait => (540, 960),
+    }
 }
 
-pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
-    let port = state.config.vnc_port;
-    if is_vnc_port_open(port).await {
-        return Ok(Json(VncStatus {
-            running: true,
-            port,
-        }));
+async fn stop_wayvnc_process(state: &AppState) {
+    let mut guard = state.vnc_child.lock().await;
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    drop(guard);
+
+    let _ = Command::new("pkill").args(["-x", "wayvnc"]).status().await;
+    for _ in 0..10 {
+        if !is_vnc_port_open(state.config.vnc_port).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+/// Ensure the headless `kuroko-phone` output exists, matches `preset`, and has a non-conflicting workspace.
+async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppError> {
+    let monitors = read_monitors().await;
+    let primary = pick_primary_monitor(&monitors).cloned();
+    let (primary_w, primary_h, primary_ws) = primary
+        .as_ref()
+        .map(|m| (m.width, m.height, m.active_ws))
+        .unwrap_or((1366, 768, 1));
+
+    let (w, h) = preset_dimensions(preset, primary_w, primary_h);
+    let existed = find_virtual_monitor(&monitors).is_some();
+
+    if !existed {
+        run_hyprctl(&["output", "create", "headless", VIRTUAL_OUTPUT_NAME]).await?;
+        tokio::time::sleep(Duration::from_millis(160)).await;
     }
 
+    let spec = format!("{VIRTUAL_OUTPUT_NAME},{w}x{h}@60,{primary_w}x0,1");
+    run_hyprctl(&["keyword", "monitor", &spec]).await?;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    let refreshed = read_monitors().await;
+    let vmon_ws = find_virtual_monitor(&refreshed)
+        .map(|m| m.active_ws)
+        .unwrap_or(-1);
+
+    if !existed || vmon_ws <= 0 || vmon_ws == primary_ws {
+        let chosen_ws = pick_initial_phone_workspace(primary_ws).await;
+        let _ = switch_phone_workspace(chosen_ws).await;
+    }
+
+    // Safety guard: ensure primary laptop monitor stayed on its original workspace
+    if let Some(pm) = &primary
+        && primary_ws > 0
+    {
+        let after = read_monitors().await;
+        if let Some(cur_pm) = after.iter().find(|m| m.name == pm.name)
+            && cur_pm.active_ws != primary_ws
+        {
+            let restore_arg = format!("{primary_ws} {}", pm.name);
+            let _ = run_hyprctl(&["dispatch", "moveworkspacetomonitor", &restore_arg]).await;
+            let _ = run_hyprctl(&["dispatch", "focusmonitor", &pm.name]).await;
+            let _ = run_hyprctl(&["dispatch", "workspace", &primary_ws.to_string()]).await;
+            let _ = run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await;
+        }
+    }
+
+    Ok((w, h))
+}
+
+async fn remove_virtual_output() {
+    let monitors = read_monitors().await;
+    if find_virtual_monitor(&monitors).is_none() {
+        return;
+    }
+    let primary = pick_primary_monitor(&monitors).cloned();
+    let _ = run_hyprctl(&["output", "remove", VIRTUAL_OUTPUT_NAME]).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    if let Some(pm) = primary
+        && pm.active_ws > 0
+    {
+        let _ = run_hyprctl(&["dispatch", "focusmonitor", &pm.name]).await;
+        let _ = run_hyprctl(&["dispatch", "workspace", &pm.active_ws.to_string()]).await;
+    }
+}
+
+async fn spawn_wayvnc_for_output(
+    state: &AppState,
+    target_output: Option<&str>,
+) -> Result<(), AppError> {
+    let port = state.config.vnc_port;
     let wenv = detect_wayland_env();
     let wayland_display = wenv.wayland_display.ok_or_else(|| {
         AppError::Internal(
@@ -60,18 +167,17 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
 
     if guard.is_none() {
         let mut cmd = Command::new("wayvnc");
-        cmd.args([
-            "--render-cursor",
-            "--max-fps=30",
-            "127.0.0.1",
-            &port.to_string(),
-        ])
-        .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir)
-        .env("WAYLAND_DISPLAY", &wayland_display)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        cmd.args(["--render-cursor", "--max-fps=30"]);
+        if let Some(out) = target_output {
+            cmd.args(["-o", out]);
+        }
+        cmd.args(["127.0.0.1", &port.to_string()])
+            .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir)
+            .env("WAYLAND_DISPLAY", &wayland_display)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
         if let Some(sig) = &wenv.hyprland_signature {
             cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
@@ -81,17 +187,16 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
             .spawn()
             .map_err(|e| AppError::Internal(format!("gagal menjalankan wayvnc: {e}")))?;
         *guard = Some(child);
-        info!("spawned wayvnc on 127.0.0.1:{port} (WAYLAND_DISPLAY={wayland_display})");
+        info!(
+            "spawned wayvnc on 127.0.0.1:{port} (output={}, WAYLAND_DISPLAY={wayland_display})",
+            target_output.unwrap_or("default")
+        );
     }
     drop(guard);
 
-    // Wait briefly for wayvnc socket to listen
-    for _ in 0..20 {
+    for _ in 0..25 {
         if is_vnc_port_open(port).await {
-            return Ok(Json(VncStatus {
-                running: true,
-                port,
-            }));
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -101,21 +206,107 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
     ))
 }
 
-pub async fn vnc_stop(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
-    let mut guard = state.vnc_child.lock().await;
-    if let Some(mut child) = guard.take() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+async fn current_vnc_status(state: &AppState) -> VncStatus {
+    let port = state.config.vnc_port;
+    let running = is_vnc_port_open(port).await;
+    let mode = *state.display_mode.read().await;
+    let preset = *state.display_preset.read().await;
+    let monitors = read_monitors().await;
+
+    let active_mon = match mode {
+        DisplayMode::Dual => find_virtual_monitor(&monitors).or_else(|| pick_primary_monitor(&monitors)),
+        DisplayMode::Mirror => pick_primary_monitor(&monitors),
+    };
+
+    let (output, width, height) = active_mon
+        .map(|m| (Some(m.name.clone()), m.width, m.height))
+        .unwrap_or((None, 1366, 768));
+
+    VncStatus {
+        running,
+        port,
+        mode,
+        preset,
+        output,
+        width,
+        height,
     }
-    drop(guard);
+}
 
-    // Also stop any stray wayvnc process owned by current user on this port
-    let _ = Command::new("pkill").args(["-x", "wayvnc"]).status().await;
+pub async fn vnc_status(State(state): State<Arc<AppState>>) -> Json<VncStatus> {
+    Json(current_vnc_status(&state).await)
+}
 
-    Ok(Json(VncStatus {
-        running: false,
-        port: state.config.vnc_port,
-    }))
+pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
+    let mode = *state.display_mode.read().await;
+    let preset = *state.display_preset.read().await;
+    let monitors_before = read_monitors().await;
+    let virtual_missing = find_virtual_monitor(&monitors_before).is_none();
+
+    let target_output: Option<String> = match mode {
+        DisplayMode::Dual => {
+            ensure_virtual_output(preset).await?;
+            Some(VIRTUAL_OUTPUT_NAME.to_owned())
+        }
+        DisplayMode::Mirror => pick_primary_monitor(&monitors_before).map(|m| m.name.clone()),
+    };
+
+    let needs_spawn = !is_vnc_port_open(state.config.vnc_port).await
+        || (mode == DisplayMode::Dual && virtual_missing);
+    if needs_spawn {
+        if mode == DisplayMode::Dual && virtual_missing {
+            stop_wayvnc_process(&state).await;
+        }
+        spawn_wayvnc_for_output(&state, target_output.as_deref()).await?;
+    }
+
+    Ok(Json(current_vnc_status(&state).await))
+}
+
+pub async fn vnc_set_mode(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SetModePayload>,
+) -> Result<Json<VncStatus>, AppError> {
+    let prev_mode = *state.display_mode.read().await;
+    let prev_preset = *state.display_preset.read().await;
+    let next_mode = payload.mode;
+    let next_preset = payload.preset.unwrap_or(prev_preset);
+    let monitors_before = read_monitors().await;
+    let virtual_missing = find_virtual_monitor(&monitors_before).is_none();
+
+    *state.display_mode.write().await = next_mode;
+    *state.display_preset.write().await = next_preset;
+
+    let needs_restart = prev_mode != next_mode
+        || (next_mode == DisplayMode::Dual && (prev_preset != next_preset || virtual_missing))
+        || !is_vnc_port_open(state.config.vnc_port).await;
+
+    if needs_restart {
+        stop_wayvnc_process(&state).await;
+    }
+
+    let target_output: Option<String> = match next_mode {
+        DisplayMode::Dual => {
+            ensure_virtual_output(next_preset).await?;
+            Some(VIRTUAL_OUTPUT_NAME.to_owned())
+        }
+        DisplayMode::Mirror => {
+            remove_virtual_output().await;
+            let monitors = read_monitors().await;
+            pick_primary_monitor(&monitors).map(|m| m.name.clone())
+        }
+    };
+
+    if needs_restart {
+        spawn_wayvnc_for_output(&state, target_output.as_deref()).await?;
+    }
+
+    Ok(Json(current_vnc_status(&state).await))
+}
+
+pub async fn vnc_stop(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
+    stop_wayvnc_process(&state).await;
+    Ok(Json(current_vnc_status(&state).await))
 }
 
 pub async fn ws_vnc(
@@ -171,3 +362,23 @@ async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_dimensions_resolve_all_modes() {
+        assert_eq!(preset_dimensions(DisplayPreset::Hd, 1920, 1080), (1280, 720));
+        assert_eq!(
+            preset_dimensions(DisplayPreset::Laptop, 1366, 768),
+            (1366, 768)
+        );
+        assert_eq!(preset_dimensions(DisplayPreset::Laptop, 0, 0), (1366, 768));
+        assert_eq!(
+            preset_dimensions(DisplayPreset::Portrait, 1366, 768),
+            (540, 960)
+        );
+    }
+}
+

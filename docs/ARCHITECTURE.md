@@ -37,6 +37,15 @@ Running a VNC server continuously wastes CPU/GPU cycles on an idle laptop. Kurok
 
 Because `wayvnc` binds exclusively to `127.0.0.1`, VNC is never directly reachable over the network—every connection must pass through Kuroko's authenticated `/ws/vnc` route over Tailscale.
 
+### Dual Independent Display (Extend Mode)
+
+When switched to **Dual** mode via `POST /api/vnc/mode`, Kuroko turns your phone into an independent second monitor rather than mirroring the laptop panel:
+
+1. Creates a native Hyprland headless monitor (`hyprctl output create headless kuroko-phone`) and sizes it live to the selected preset (`hd`: `1280×720`, `laptop`: native primary resolution, `portrait`: `540×960`) positioned beside the primary panel.
+2. Assigns `kuroko-phone` to a non-conflicting positive workspace (`1..=10`) while guarding `eDP-1` so the laptop stays on its current workspace untouched.
+3. Restarts `wayvnc` bound strictly to `-o kuroko-phone` so frame capture and pointer coordinates stay isolated to the phone display.
+4. All phone workspace switches use `moveworkspacetomonitor <N> kuroko-phone` + `focusmonitor kuroko-phone` + `workspace <N>`, and dedicated actions (`swap_screens`, `push_to_laptop`, `pull_from_laptop`) exchange workspaces or active windows between displays. Switching back to **Mirror** or shutting down `kuroko` cleanly removes `kuroko-phone` via `hyprctl output remove kuroko-phone`.
+
 ---
 
 ## 4. Virtual Trackpad, Pinch-Zoom & 2-Finger Scroll (`web/src/screen.ts`)

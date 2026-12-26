@@ -68,6 +68,7 @@ Execute a Hyprland workspace, window, shortcut, clipboard-paste, or live-bind ac
   ```
 - **Supported `action` values**:
   - **Workspaces**: `ws_next`, `ws_prev`, `ws_empty`, `ws_goto` (`arg`: `1..10`), `move_ws_next`, `move_ws_prev`, `move_ws_goto` (`arg`: `1..10`), `move_ws_empty`
+  - **Dual Independent Display**: `swap_screens` (swap laptop & phone workspaces), `push_to_laptop` (move focused phone window to laptop's active workspace), `pull_from_laptop` (pull laptop's focused window to phone's workspace)
   - **Window Focus & Management**: `focus_left`, `focus_right`, `focus_up`, `focus_down`, `cycle_window`, `fullscreen`, `toggle_floating`, `scratchpad`, `close_window`
   - **App Launchers (resolved dynamically via `hyprctl binds -j`)**: `open_terminal`, `open_browser`, `open_editor`, `open_files`, `app_launcher`, `show_tmux` (`arg`: tmux session name)
   - **Audio & Lock**: `vol_up`, `vol_down`, `vol_mute`, `lock`, `agy_voice`
@@ -79,30 +80,46 @@ Execute a Hyprland workspace, window, shortcut, clipboard-paste, or live-bind ac
   ```json
   {
     "ok": true,
-    "label": "Workspace 2",
-    "active_id": 2,
+    "label": "HP → Layar 1",
+    "active_id": 1,
+    "laptop_ws_id": 2,
+    "dual_active": true,
     "workspaces": [...]
   }
   ```
 
 ---
 
-## Screen Streaming (WayVNC)
+## Screen Streaming (WayVNC & Dual Display)
 
 ### `GET /api/vnc/status`
-Check whether `wayvnc` is currently listening on `127.0.0.1:<vnc_port>`.
-
-- **Response**: `{ "running": true, "port": 5900 }`
+Return `wayvnc` status, active `mode` (`"mirror"` | `"dual"`), `preset` (`"hd"` | `"laptop"` | `"portrait"`), `output`, `width`, and `height`.
 
 ### `POST /api/vnc/start`
-Spawn `wayvnc --render-cursor 127.0.0.1 <vnc_port>` if not already running and wait until ready.
+Spawn `wayvnc --render-cursor --max-fps=30 -o <output> 127.0.0.1 <vnc_port>` if not already running and wait until ready.
 
-- **Response**: `{ "running": true, "port": 5900 }`
+### `POST /api/vnc/mode`
+Switch between **Mirror** (primary laptop output) and **Dual** (independent Hyprland headless output `kuroko-phone`) and/or resize resolution preset (`hd` = `1280×720`, `laptop` = primary native, `portrait` = `540×960`).
+
+- **Body**:
+  ```json
+  { "mode": "dual", "preset": "hd" }
+  ```
+- **Response**:
+  ```json
+  {
+    "running": true,
+    "port": 5900,
+    "mode": "dual",
+    "preset": "hd",
+    "output": "kuroko-phone",
+    "width": 1280,
+    "height": 720
+  }
+  ```
 
 ### `POST /api/vnc/stop`
 Terminate the managed `wayvnc` child process.
-
-- **Response**: `{ "running": false, "port": 5900 }`
 
 ### `WS /ws/vnc`
 Binary WebSocket-to-TCP bridge forwarding raw RFB protocol frames to `127.0.0.1:<vnc_port>` (consumed by `noVNC`).

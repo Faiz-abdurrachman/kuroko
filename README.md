@@ -66,6 +66,11 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 | **`🔍` Camera HUD** | Hidden-by-default floating toolbar: step zoom (`−` / `+` / `1.0× ↺`), 1-tap **Snap Left / Right** (`◧` / `◨`) for split windows, **1-finger Pan mode** toggle, and a **60fps mini analog thumbstick** (orientation-aware in `force-landscape`) |
 | **`▲` / `▼` buttons** | Tap for single step or press-and-hold for smooth accelerating scroll |
 
+- **Dual Independent Display (`Mirror` ↔ `Dual`)**: Tap **`WS N ▾`** in the topbar to switch between mirroring your laptop (`eDP-1`) and spawning an isolated Hyprland headless virtual display (`kuroko-phone`) via `wayvnc -o kuroko-phone`:
+  - Keep your laptop on one workspace (e.g. WS 2) while viewing and controlling a completely different workspace (e.g. WS 1) on your phone simultaneously.
+  - Switch resolutions on the fly: **`HD 720p` (`1280×720`)**, **`Laptop` (native `1366×768`)**, or **`Portrait` (`540×960`)**.
+  - 1-tap actions: **Swap Screens (`⇄`)**, **Send Window to Laptop (`←`)**, and **Pull Window from Laptop (`→`)**. Automatically removes the virtual output on Mirror switch or shutdown.
+
 ### 2. Phone Microphone → PipeWire Virtual Mic (`🎙`)
 - Tap the mic button on the Screen dock to stream your phone's microphone over encrypted WSS as 16 kHz mono signed-16-bit PCM directly into an isolated PipeWire `Audio/Source/Virtual` node (`kuroko_mic`).
 - Links `pw-cat` (`node.autoconnect=false`) explicitly to `kuroko_mic` via `pw-link`, switches the laptop's default input source temporarily, and triggers your focused coding agent's voice hotkey (`F5` by default, or custom `voice_trigger_cmd`).

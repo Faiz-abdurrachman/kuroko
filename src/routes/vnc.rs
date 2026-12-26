@@ -24,7 +24,7 @@ use crate::{
         find_virtual_monitor, pick_initial_phone_workspace, pick_primary_monitor, read_monitors,
         run_hyprctl, switch_phone_workspace,
     },
-    state::{AppState, DisplayMode, DisplayPreset, VIRTUAL_OUTPUT_NAME},
+    state::{AppState, DisplayMode, DisplayPreset, StreamQuality, VIRTUAL_OUTPUT_NAME},
 };
 
 #[derive(Debug, Serialize)]
@@ -33,6 +33,9 @@ pub struct VncStatus {
     pub port: u16,
     pub mode: DisplayMode,
     pub preset: DisplayPreset,
+    pub quality: StreamQuality,
+    pub gpu_active: bool,
+    pub max_fps: u32,
     pub output: Option<String>,
     pub width: u32,
     pub height: u32,
@@ -40,8 +43,9 @@ pub struct VncStatus {
 
 #[derive(Debug, Deserialize)]
 pub struct SetModePayload {
-    pub mode: DisplayMode,
+    pub mode: Option<DisplayMode>,
     pub preset: Option<DisplayPreset>,
+    pub quality: Option<StreamQuality>,
 }
 
 async fn is_vnc_port_open(port: u16) -> bool {
@@ -146,9 +150,11 @@ async fn remove_virtual_output() {
     }
 }
 
-async fn spawn_wayvnc_for_output(
+async fn spawn_wayvnc_once(
     state: &AppState,
     target_output: Option<&str>,
+    max_fps: u32,
+    use_gpu: bool,
 ) -> Result<(), AppError> {
     let port = state.config.vnc_port;
     let wenv = detect_wayland_env();
@@ -167,7 +173,10 @@ async fn spawn_wayvnc_for_output(
 
     if guard.is_none() {
         let mut cmd = Command::new("wayvnc");
-        cmd.args(["--render-cursor", "--max-fps=30"]);
+        if use_gpu {
+            cmd.arg("--gpu");
+        }
+        cmd.args(["--render-cursor", &format!("--max-fps={max_fps}")]);
         if let Some(out) = target_output {
             cmd.args(["-o", out]);
         }
@@ -188,7 +197,7 @@ async fn spawn_wayvnc_for_output(
             .map_err(|e| AppError::Internal(format!("gagal menjalankan wayvnc: {e}")))?;
         *guard = Some(child);
         info!(
-            "spawned wayvnc on 127.0.0.1:{port} (output={}, WAYLAND_DISPLAY={wayland_display})",
+            "spawned wayvnc on 127.0.0.1:{port} (output={}, gpu={use_gpu}, max_fps={max_fps}, WAYLAND_DISPLAY={wayland_display})",
             target_output.unwrap_or("default")
         );
     }
@@ -196,7 +205,20 @@ async fn spawn_wayvnc_for_output(
 
     for _ in 0..25 {
         if is_vnc_port_open(port).await {
+            *state.vnc_gpu_active.write().await = use_gpu;
             return Ok(());
+        }
+        // Fail fast if wayvnc exited prematurely (e.g. missing VA-API / DRM render node)
+        {
+            let mut guard = state.vnc_child.lock().await;
+            if let Some(child) = guard.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                *guard = None;
+                return Err(AppError::Internal(format!(
+                    "wayvnc berhenti saat startup (gpu={use_gpu}, status={status})"
+                )));
+            }
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -206,11 +228,31 @@ async fn spawn_wayvnc_for_output(
     ))
 }
 
+async fn spawn_wayvnc_for_output(
+    state: &AppState,
+    target_output: Option<&str>,
+    quality: StreamQuality,
+) -> Result<(), AppError> {
+    let max_fps = quality.max_fps();
+    if quality.use_gpu() {
+        match spawn_wayvnc_once(state, target_output, max_fps, true).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                warn!("wayvnc --gpu gagal ({err}); fallback ke mode CPU");
+                stop_wayvnc_process(state).await;
+            }
+        }
+    }
+    spawn_wayvnc_once(state, target_output, max_fps, false).await
+}
+
 async fn current_vnc_status(state: &AppState) -> VncStatus {
     let port = state.config.vnc_port;
     let running = is_vnc_port_open(port).await;
     let mode = *state.display_mode.read().await;
     let preset = *state.display_preset.read().await;
+    let quality = *state.stream_quality.read().await;
+    let gpu_active = running && *state.vnc_gpu_active.read().await;
     let monitors = read_monitors().await;
 
     let active_mon = match mode {
@@ -227,6 +269,9 @@ async fn current_vnc_status(state: &AppState) -> VncStatus {
         port,
         mode,
         preset,
+        quality,
+        gpu_active,
+        max_fps: quality.max_fps(),
         output,
         width,
         height,
@@ -240,6 +285,7 @@ pub async fn vnc_status(State(state): State<Arc<AppState>>) -> Json<VncStatus> {
 pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
     let mode = *state.display_mode.read().await;
     let preset = *state.display_preset.read().await;
+    let quality = *state.stream_quality.read().await;
     let monitors_before = read_monitors().await;
     let virtual_missing = find_virtual_monitor(&monitors_before).is_none();
 
@@ -257,7 +303,7 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
         if mode == DisplayMode::Dual && virtual_missing {
             stop_wayvnc_process(&state).await;
         }
-        spawn_wayvnc_for_output(&state, target_output.as_deref()).await?;
+        spawn_wayvnc_for_output(&state, target_output.as_deref(), quality).await?;
     }
 
     Ok(Json(current_vnc_status(&state).await))
@@ -269,16 +315,23 @@ pub async fn vnc_set_mode(
 ) -> Result<Json<VncStatus>, AppError> {
     let prev_mode = *state.display_mode.read().await;
     let prev_preset = *state.display_preset.read().await;
-    let next_mode = payload.mode;
+    let prev_quality = *state.stream_quality.read().await;
+    let next_mode = payload.mode.unwrap_or(prev_mode);
     let next_preset = payload.preset.unwrap_or(prev_preset);
+    let next_quality = payload.quality.unwrap_or(prev_quality);
     let monitors_before = read_monitors().await;
     let virtual_missing = find_virtual_monitor(&monitors_before).is_none();
 
     *state.display_mode.write().await = next_mode;
     *state.display_preset.write().await = next_preset;
+    *state.stream_quality.write().await = next_quality;
+
+    let wayvnc_profile_changed = prev_quality.use_gpu() != next_quality.use_gpu()
+        || prev_quality.max_fps() != next_quality.max_fps();
 
     let needs_restart = prev_mode != next_mode
         || (next_mode == DisplayMode::Dual && (prev_preset != next_preset || virtual_missing))
+        || wayvnc_profile_changed
         || !is_vnc_port_open(state.config.vnc_port).await;
 
     if needs_restart {
@@ -287,18 +340,22 @@ pub async fn vnc_set_mode(
 
     let target_output: Option<String> = match next_mode {
         DisplayMode::Dual => {
-            ensure_virtual_output(next_preset).await?;
+            if prev_mode != DisplayMode::Dual || prev_preset != next_preset || virtual_missing {
+                ensure_virtual_output(next_preset).await?;
+            }
             Some(VIRTUAL_OUTPUT_NAME.to_owned())
         }
         DisplayMode::Mirror => {
-            remove_virtual_output().await;
+            if prev_mode != DisplayMode::Mirror {
+                remove_virtual_output().await;
+            }
             let monitors = read_monitors().await;
             pick_primary_monitor(&monitors).map(|m| m.name.clone())
         }
     };
 
     if needs_restart {
-        spawn_wayvnc_for_output(&state, target_output.as_deref()).await?;
+        spawn_wayvnc_for_output(&state, target_output.as_deref(), next_quality).await?;
     }
 
     Ok(Json(current_vnc_status(&state).await))
@@ -306,6 +363,7 @@ pub async fn vnc_set_mode(
 
 pub async fn vnc_stop(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
     stop_wayvnc_process(&state).await;
+    *state.vnc_gpu_active.write().await = false;
     Ok(Json(current_vnc_status(&state).await))
 }
 
@@ -332,7 +390,7 @@ async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let shutdown = state.shutdown.clone();
 
-    let mut tcp_buf = vec![0u8; 32 * 1024];
+    let mut tcp_buf = vec![0u8; 128 * 1024];
 
     loop {
         tokio::select! {
@@ -380,5 +438,18 @@ mod tests {
             (540, 960)
         );
     }
+
+    #[test]
+    fn stream_quality_profiles_map_gpu_and_fps() {
+        assert!(StreamQuality::Eco.use_gpu());
+        assert_eq!(StreamQuality::Eco.max_fps(), 30);
+        assert!(StreamQuality::Smooth.use_gpu());
+        assert_eq!(StreamQuality::Smooth.max_fps(), 60);
+        assert!(StreamQuality::Sharp.use_gpu());
+        assert_eq!(StreamQuality::Sharp.max_fps(), 60);
+        assert!(!StreamQuality::Compat.use_gpu());
+        assert_eq!(StreamQuality::Compat.max_fps(), 30);
+    }
 }
+
 

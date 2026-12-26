@@ -674,6 +674,10 @@ body.kbd-open .mic-btn {
   gap: 4px;
 }
 
+.popover-presets.cols-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
 .popover-presets .popover-item {
   text-align: center;
   padding: 0 4px;

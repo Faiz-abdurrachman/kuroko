@@ -1,6 +1,7 @@
 import RFB from '@novnc/novnc';
 import { api, showToast, wsUrl } from './api';
 import { CameraHudController, createCameraHud } from './cam_hud';
+import { installSafeH264, RfbInternals, SafeH264Handle } from './h264_safe';
 import { createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createVirtualMicStreamer } from './mic_stream';
 import { createSmoothScroller, SmoothScroller } from './scroll_ctrl';
@@ -10,9 +11,61 @@ const KBD_SVG =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>';
 
 const ZOOM_STEPS = [1.0, 1.5, 2.0, 2.6, 3.2];
+const QUALITY_STORAGE_KEY = 'kuroko_stream_quality';
 
 export type DisplayMode = 'mirror' | 'dual';
 export type DisplayPreset = 'hd' | 'laptop' | 'portrait';
+export type StreamQuality = 'eco' | 'smooth' | 'sharp' | 'compat';
+
+const STREAM_PROFILES: Record<
+  StreamQuality,
+  { label: string; title: string; rfbQuality: number; rfbCompression: number; fps: number; gpu: boolean }
+> = {
+  eco: {
+    label: 'Hemat',
+    title: '~1.3 Mbps · 30fps GPU H.264 (irit kuota & sinyal lemah)',
+    rfbQuality: 2,
+    rfbCompression: 1,
+    fps: 30,
+    gpu: true,
+  },
+  smooth: {
+    label: 'Smooth',
+    title: '~2.5 Mbps · 60fps GPU H.264 (rekomendasi)',
+    rfbQuality: 4,
+    rfbCompression: 1,
+    fps: 60,
+    gpu: true,
+  },
+  sharp: {
+    label: 'Tajam',
+    title: '~7.8 Mbps · 60fps GPU H.264 (teks ekstra tajam)',
+    rfbQuality: 6,
+    rfbCompression: 1,
+    fps: 60,
+    gpu: true,
+  },
+  compat: {
+    label: 'JPEG',
+    title: 'Mode kompatibel CPU Tight JPEG (fallback)',
+    rfbQuality: 4,
+    rfbCompression: 2,
+    fps: 30,
+    gpu: false,
+  },
+};
+
+function loadSavedQuality(): StreamQuality {
+  try {
+    const raw = localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (raw === 'eco' || raw === 'smooth' || raw === 'sharp' || raw === 'compat') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'smooth';
+}
 
 interface WorkspaceItem {
   id: number;
@@ -43,15 +96,18 @@ interface VncStatusResponse {
   port: number;
   mode: DisplayMode;
   preset: DisplayPreset;
+  quality: StreamQuality;
+  gpu_active: boolean;
+  max_fps: number;
   output: string | null;
   width: number;
   height: number;
 }
 
-interface InternalRfb extends RFB {
+interface InternalRfb extends RFB, RfbInternals {
   _fbWidth?: number;
   _fbHeight?: number;
-  _display?: { _scale?: number };
+  _display?: RfbInternals['_display'] & { _scale?: number };
   _sendMouse?: (x: number, y: number, mask: number) => void;
 }
 
@@ -73,6 +129,7 @@ export function createScreenPanel(opts: {
   onWorkspaceChange: (activeId: number, dualActive: boolean, laptopWsId: number | null) => void;
 }): ScreenController {
   let rfb: InternalRfb | null = null;
+  let h264Handle: SafeH264Handle | null = null;
   let hostEl: HTMLElement | null = null;
   let touchLayerEl: HTMLElement | null = null;
   let overlayEl: HTMLElement | null = null;
@@ -91,6 +148,9 @@ export function createScreenPanel(opts: {
   let laptopWsId: number | null = null;
   let displayMode: DisplayMode = 'mirror';
   let displayPreset: DisplayPreset = 'hd';
+  let streamQuality: StreamQuality = loadSavedQuality();
+  let serverGpuActive = false;
+  let serverMaxFps = 60;
   let workspaces: WorkspaceItem[] = [];
   let connecting = false;
   let switchingMode = false;
@@ -522,12 +582,9 @@ export function createScreenPanel(opts: {
     }
   }
 
-  function disconnect(): void {
-    virtualMic.stop();
-    scroller?.cancel();
-    closeLaptopKbdFn?.();
-    camHud?.close();
-    displayMenuBackdropEl?.classList.add('hidden');
+  function destroyRfb(): void {
+    h264Handle?.destroy();
+    h264Handle = null;
     if (rfb) {
       try {
         rfb.disconnect();
@@ -536,6 +593,15 @@ export function createScreenPanel(opts: {
       }
       rfb = null;
     }
+  }
+
+  function disconnect(): void {
+    virtualMic.stop();
+    scroller?.cancel();
+    closeLaptopKbdFn?.();
+    camHud?.close();
+    displayMenuBackdropEl?.classList.add('hidden');
+    destroyRfb();
     overlayEl?.classList.remove('hidden');
   }
 
@@ -546,9 +612,18 @@ export function createScreenPanel(opts: {
     if (overlayTextEl) overlayTextEl.textContent = 'Menghubungkan layar...';
 
     try {
-      const st = await api<VncStatusResponse>('/api/vnc/start', { method: 'POST' });
+      let st = await api<VncStatusResponse>('/api/vnc/start', { method: 'POST' });
+      if (st.quality !== streamQuality) {
+        st = await api<VncStatusResponse>('/api/vnc/mode', {
+          method: 'POST',
+          body: JSON.stringify({ quality: streamQuality }),
+        });
+      }
       displayMode = st.mode;
       displayPreset = st.preset;
+      streamQuality = st.quality;
+      serverGpuActive = st.gpu_active;
+      serverMaxFps = st.max_fps;
       opts.onWorkspaceChange(activeWs, displayMode === 'dual', laptopWsId);
       renderDisplayMenuFn?.();
     } catch (e) {
@@ -559,14 +634,28 @@ export function createScreenPanel(opts: {
 
     hostEl.innerHTML = '';
     try {
+      const prof = STREAM_PROFILES[streamQuality];
       const client = new RFB(hostEl, wsUrl('/ws/vnc'), {
         wsProtocols: ['binary'],
       }) as InternalRfb;
       client.scaleViewport = true;
       client.resizeSession = false;
       client.showDotCursor = true;
-      client.qualityLevel = 6;
-      client.compressionLevel = 2;
+      client.qualityLevel = prof.rfbQuality;
+      client.compressionLevel = prof.rfbCompression;
+
+      h264Handle?.destroy();
+      h264Handle = installSafeH264(client, {
+        onFirstH264Frame: () => {
+          renderDisplayMenuFn?.();
+        },
+        onFatalFault: () => {
+          if (streamQuality !== 'compat') {
+            showToast('H.264 bermasalah, beralih ke JPEG...');
+            void setStreamQuality('compat');
+          }
+        },
+      });
 
       client.addEventListener('connect', () => {
         connecting = false;
@@ -577,10 +666,13 @@ export function createScreenPanel(opts: {
           cursorX = fbW / 2;
           cursorY = fbH / 2;
         }
+        renderDisplayMenuFn?.();
       });
 
       client.addEventListener('disconnect', () => {
         connecting = false;
+        h264Handle?.destroy();
+        h264Handle = null;
         rfb = null;
         if (!switchingMode) {
           overlayEl?.classList.remove('hidden');
@@ -605,23 +697,19 @@ export function createScreenPanel(opts: {
         nextMode === 'dual' ? 'Menyiapkan layar terpisah...' : 'Kembali ke mode Mirror...';
     }
 
-    if (rfb) {
-      try {
-        rfb.disconnect();
-      } catch {
-        // ignore
-      }
-      rfb = null;
-    }
+    destroyRfb();
     connecting = false;
 
     try {
       const st = await api<VncStatusResponse>('/api/vnc/mode', {
         method: 'POST',
-        body: JSON.stringify({ mode: nextMode, preset: nextPreset }),
+        body: JSON.stringify({ mode: nextMode, preset: nextPreset, quality: streamQuality }),
       });
       displayMode = st.mode;
       displayPreset = st.preset;
+      streamQuality = st.quality;
+      serverGpuActive = st.gpu_active;
+      serverMaxFps = st.max_fps;
       resetZoom();
       await refreshWorkspaces();
       switchingMode = false;
@@ -631,6 +719,62 @@ export function createScreenPanel(opts: {
           ? `Dual aktif (${st.width}×${st.height})`
           : 'Mode Mirror (Layar Laptop)',
       );
+    } catch (e) {
+      switchingMode = false;
+      showToast((e as Error).message);
+      await connect();
+    }
+  }
+
+  async function setStreamQuality(nextQuality: StreamQuality): Promise<void> {
+    if (switchingMode) return;
+    const prevQuality = streamQuality;
+    const prevProf = STREAM_PROFILES[prevQuality];
+    const nextProf = STREAM_PROFILES[nextQuality];
+    streamQuality = nextQuality;
+    try {
+      localStorage.setItem(QUALITY_STORAGE_KEY, nextQuality);
+    } catch {
+      // ignore storage errors
+    }
+
+    const needsRestart = prevProf.gpu !== nextProf.gpu || prevProf.fps !== nextProf.fps || !rfb;
+    displayMenuBackdropEl?.classList.add('hidden');
+
+    if (!needsRestart && rfb) {
+      try {
+        const st = await api<VncStatusResponse>('/api/vnc/mode', {
+          method: 'POST',
+          body: JSON.stringify({ quality: nextQuality }),
+        });
+        serverGpuActive = st.gpu_active;
+        serverMaxFps = st.max_fps;
+        rfb.qualityLevel = nextProf.rfbQuality;
+        rfb.compressionLevel = nextProf.rfbCompression;
+        renderDisplayMenuFn?.();
+        showToast(`Stream: ${nextProf.label} (${st.gpu_active ? 'H.264' : 'JPEG'} · ${st.max_fps}fps)`);
+      } catch (e) {
+        showToast((e as Error).message);
+      }
+      return;
+    }
+
+    switchingMode = true;
+    overlayEl?.classList.remove('hidden');
+    if (overlayTextEl) overlayTextEl.textContent = `Mengatur stream ${nextProf.label}...`;
+    destroyRfb();
+    connecting = false;
+
+    try {
+      const st = await api<VncStatusResponse>('/api/vnc/mode', {
+        method: 'POST',
+        body: JSON.stringify({ quality: nextQuality }),
+      });
+      serverGpuActive = st.gpu_active;
+      serverMaxFps = st.max_fps;
+      switchingMode = false;
+      await connect();
+      showToast(`Stream: ${nextProf.label} (${st.gpu_active ? 'GPU H.264' : 'JPEG'} · ${st.max_fps}fps)`);
     } catch (e) {
       switchingMode = false;
       showToast((e as Error).message);
@@ -1121,12 +1265,42 @@ export function createScreenPanel(opts: {
       }
       menuEl.append(presetLabel, presetRow);
 
-      if (displayMode === 'dual') {
-        const meta = document.createElement('div');
-        meta.className = 'popover-meta';
-        meta.textContent = `Laptop: WS ${laptopWsId ?? '?'}  ·  HP: WS ${activeWs}`;
-        menuEl.appendChild(meta);
+      const qualLabel = document.createElement('div');
+      qualLabel.className = 'popover-label';
+      qualLabel.textContent = 'Kualitas Stream';
 
+      const qualRow = document.createElement('div');
+      qualRow.className = 'popover-presets cols-4';
+
+      const qualities: StreamQuality[] = ['eco', 'smooth', 'sharp', 'compat'];
+      for (const q of qualities) {
+        const info = STREAM_PROFILES[q];
+        const qb = document.createElement('button');
+        qb.type = 'button';
+        qb.className = `popover-item${streamQuality === q ? ' active' : ''}`;
+        qb.textContent = info.label;
+        qb.title = info.title;
+        qb.addEventListener('click', () => void setStreamQuality(q));
+        qualRow.appendChild(qb);
+      }
+      menuEl.append(qualLabel, qualRow);
+
+      const stats = h264Handle?.getStats();
+      const codecText = stats?.h264Active
+        ? `H.264 GPU · ${serverMaxFps}fps`
+        : serverGpuActive
+          ? `GPU Ready · ${serverMaxFps}fps`
+          : `Tight JPEG · ${serverMaxFps}fps`;
+
+      const meta = document.createElement('div');
+      meta.className = 'popover-meta';
+      meta.textContent =
+        displayMode === 'dual'
+          ? `Laptop WS ${laptopWsId ?? '?'} · HP WS ${activeWs} · ${codecText}`
+          : codecText;
+      menuEl.appendChild(meta);
+
+      if (displayMode === 'dual') {
         const actLabel = document.createElement('div');
         actLabel.className = 'popover-label';
         actLabel.textContent = 'Aksi Dual Layar';

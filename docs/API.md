@@ -1,0 +1,192 @@
+# Kuroko API Reference
+
+All routes except `/api/me`, `/api/login`, `/api/logout`, and static frontend assets require authentication via either:
+
+- Cookie: `kuroko_session=<token>` (set automatically by `POST /api/login`, `HttpOnly`, 30-day TTL)
+- Header: `Authorization: Bearer <pin_or_session_token>`
+
+Error responses return JSON in the format:
+
+```json
+{ "error": "human-readable message" }
+```
+
+---
+
+## Authentication
+
+### `GET /api/me`
+Check authentication status and host identity.
+
+- **Auth**: Public
+- **Response**:
+  ```json
+  { "authenticated": true, "hostname": "arch-laptop" }
+  ```
+
+### `POST /api/login`
+Verify PIN (constant-time comparison, 5-attempt / 60 s rate limit) and issue a 30-day HMAC-SHA256 `kuroko_session` cookie.
+
+- **Auth**: Public
+- **Body**:
+  ```json
+  { "pin": "123456" }
+  ```
+- **Response**: `{ "ok": true }` + `Set-Cookie: kuroko_session=...; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+
+### `POST /api/logout`
+Expire the `kuroko_session` cookie (`Max-Age=0`).
+
+- **Auth**: Public
+- **Response**: `{ "ok": true }`
+
+---
+
+## Hyprland Desktop Control
+
+### `GET /api/hypr/state`
+Return the currently active workspace, active window title, and all non-empty workspaces.
+
+- **Response**:
+  ```json
+  {
+    "active_id": 2,
+    "active_title": "agy (agy-kuroko)",
+    "workspaces": [
+      { "id": 1, "name": "1", "windows": 1, "last_title": "Firefox" },
+      { "id": 2, "name": "2", "windows": 2, "last_title": "agy (agy-kuroko)" }
+    ]
+  }
+  ```
+
+### `POST /api/hypr/action`
+Execute a Hyprland workspace, window, shortcut, clipboard-paste, or live-bind action.
+
+- **Body**:
+  ```json
+  { "action": "ws_goto", "arg": "2" }
+  ```
+- **Supported `action` values**:
+  - **Workspaces**: `ws_next`, `ws_prev`, `ws_empty`, `ws_goto` (`arg`: workspace number), `move_ws_next`, `move_ws_prev`
+  - **Window Focus & Management**: `focus_left`, `focus_right`, `focus_up`, `focus_down`, `cycle_window`, `fullscreen`, `toggle_floating`, `scratchpad`, `close_window`
+  - **App Launchers (resolved dynamically via `hyprctl binds -j`)**: `open_terminal`, `open_browser`, `open_editor`, `open_files`, `app_launcher`, `show_tmux` (`arg`: tmux session name)
+  - **Audio & Lock**: `vol_up`, `vol_down`, `vol_mute`, `lock`, `agy_voice`
+  - **Text & Key Chords**:
+    - `type_text` (`arg`: text copied via `wl-copy` and pasted with `Ctrl+Shift+V` in terminals or `Ctrl+V` in GUI apps)
+    - `send_key` (`arg`: `ctrl_alt`, `esc`, `ctrl_c`, `ctrl_z`, `ctrl_shift_z`, `enter`, `backspace`, `alt_backspace`, `clear_prompt`, `tab`, `up`, `down`, `left`, `right`, or raw Hyprland `MOD, KEY`)
+  - **Fuzzy Live-Bind Search**: `match_bind` (`arg`: voice query matched against live `hyprctl binds -j` descriptions)
+- **Response**:
+  ```json
+  {
+    "ok": true,
+    "label": "Workspace 2",
+    "active_id": 2,
+    "workspaces": [...]
+  }
+  ```
+
+---
+
+## Screen Streaming (WayVNC)
+
+### `GET /api/vnc/status`
+Check whether `wayvnc` is currently listening on `127.0.0.1:<vnc_port>`.
+
+- **Response**: `{ "running": true, "port": 5900 }`
+
+### `POST /api/vnc/start`
+Spawn `wayvnc --render-cursor 127.0.0.1 <vnc_port>` if not already running and wait until ready.
+
+- **Response**: `{ "running": true, "port": 5900 }`
+
+### `POST /api/vnc/stop`
+Terminate the managed `wayvnc` child process.
+
+- **Response**: `{ "running": false, "port": 5900 }`
+
+### `WS /ws/vnc`
+Binary WebSocket-to-TCP bridge forwarding raw RFB protocol frames to `127.0.0.1:<vnc_port>` (consumed by `noVNC`).
+
+---
+
+## PipeWire Virtual Microphone
+
+### `WS /ws/mic?trigger_agy=1`
+Stream phone microphone audio into a temporary PipeWire `Audio/Source/Virtual` node (`kuroko_mic`) set as the system default input source.
+
+- **Query Parameters**:
+  - `trigger_agy` (`0` or `1`, default `1`): automatically trigger the voice hotkey (`voice_trigger_cmd` → `~/.local/bin/hypr-agy-voice.sh` → `F5`) on connect and on stop.
+- **Client → Server frames**:
+  - **Binary**: Raw 16 kHz, 1-channel, signed 16-bit little-endian (`s16le`) PCM audio chunks.
+  - **Text**: `"stop"` triggers the stop hotkey, flushes remaining audio, sends a clean WebSocket Close frame, restores the previous default audio source, and unloads `kuroko_mic`.
+- **Server → Client frames**:
+  - **Text**: `{"status":"recording"}` once the PipeWire link (`kuroko_feed:output_MONO` → `kuroko_mic:input_MONO`) is active.
+
+---
+
+## Terminal & `tmux`
+
+### `GET /api/tmux`
+List active `tmux` sessions on the laptop.
+
+- **Response**:
+  ```json
+  {
+    "sessions": [
+      { "name": "agy-kuroko", "windows": 1, "attached": true }
+    ]
+  }
+  ```
+
+### `WS /ws/term?session=<name>&cols=80&rows=24`
+Attach to (or create) a `tmux` session inside an async `portable-pty` shell.
+
+- **Query Parameters**:
+  - `session`: `[a-zA-Z0-9_-]{1,32}` (default `"vibe"`)
+  - `cols`, `rows`: initial terminal dimensions (clamped to safe ranges)
+- **Client → Server frames**:
+  - **Text JSON**: `{"type":"input","data":"ls\r"}` or `{"type":"resize","cols":120,"rows":36}`
+  - **Binary**: Raw bytes written directly to the PTY
+- **Server → Client frames**:
+  - **Binary**: Raw ANSI/VT100 terminal output stream
+
+---
+
+## Files & Git (Headless Backend Endpoints)
+
+All paths are canonicalized and strictly confined within `config.root_dir` (`$HOME`).
+
+### `GET /api/files?path=<relative_or_home_path>`
+List directory contents and detect whether the directory is inside a Git repository.
+
+### `GET /api/file?path=<path>`
+Read a text file (truncated cleanly if above size limit).
+
+### `GET /api/git?path=<path>`
+Return current Git `branch`, short `status`, and `diff` for a repository directory.
+
+---
+
+## Dev Ports & Reverse Proxy (Headless Backend Endpoints)
+
+### `GET /api/ports`
+Scan listening TCP dev ports via `ss -tlnp` (excluding internal Kuroko/VNC/SSH ports) and report any active Tailscale bridges.
+
+### `POST /api/ports/bridge/{port}` / `DELETE /api/ports/bridge/{port}`
+Expose or tear down a Tailscale-bound TCP bridge forwarding to `127.0.0.1:{port}`.
+
+### `ANY /preview/{port}` & `ANY /preview/{port}/{*path}`
+Authenticated HTTP reverse proxy to `http://127.0.0.1:{port}/...`.
+
+---
+
+## System & Notifications (Headless Backend Endpoints)
+
+### `GET /api/system`
+Return host OS, uptime, CPU %, RAM used/total MB, disk used/total GB, battery %, Tailscale IP/MagicDNS/online state, VNC state, and `sshd` status.
+
+### `POST /api/system/action`
+Body: `{ "action": "dpms_on" | "dpms_off" | "lock" }`.
+
+### `GET /api/notify/config` / `POST /api/notify/config` / `POST /api/notify/send`
+Inspect, update (`bot_token`, `chat_id`), or send a Telegram Bot API message (shared with `kuroko notify <message>`).

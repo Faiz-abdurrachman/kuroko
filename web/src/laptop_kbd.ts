@@ -153,17 +153,27 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
   root.setAttribute('role', 'region');
   root.setAttribute('aria-label', 'Full laptop keyboard');
 
-  const activeMods = new Set<ModId>();
+  const heldMods = new Set<ModId>();
+  const latchedMods = new Set<ModId>();
+  const sentDownMods = new Set<ModId>();
+  const consumedMods = new Set<ModId>();
+  const unlatchOnRelease = new Set<ModId>();
+  const modDownTs = new Map<ModId, number>();
+  let releaseChordTimer: number | undefined;
   let capsOn = false;
 
   const modButtons: Array<{ mod: ModId; el: HTMLButtonElement }> = [];
   const capButtonList: HTMLButtonElement[] = [];
   const dynamicKeys: Array<{ spec: KeySpec; el: HTMLButtonElement }> = [];
 
+  function isModActive(mod: ModId): boolean {
+    return heldMods.has(mod) || latchedMods.has(mod);
+  }
+
   function syncVisualState(): void {
-    const shifted = activeMods.has('shift');
+    const shifted = isModActive('shift');
     for (const { mod, el } of modButtons) {
-      el.classList.toggle('active', activeMods.has(mod));
+      el.classList.toggle('active', isModActive(mod));
     }
     for (const el of capButtonList) {
       el.classList.toggle('active', capsOn);
@@ -178,22 +188,111 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
     }
   }
 
-  function resetModifiers(): void {
-    activeMods.clear();
+  function syncWaylandMods(): void {
+    const order: ModId[] = ['ctrl', 'super', 'alt', 'shift'];
+    for (const id of order) {
+      const want = isModActive(id);
+      if (want && !sentDownMods.has(id)) {
+        opts.sendRawKey(MODS[id].keysym, MODS[id].code, true);
+        sentDownMods.add(id);
+      } else if (!want && sentDownMods.has(id)) {
+        opts.sendRawKey(MODS[id].keysym, MODS[id].code, false);
+        sentDownMods.delete(id);
+      }
+    }
     syncVisualState();
   }
 
-  function fireKey(spec: KeySpec): void {
-    if (spec.mod) {
-      if (activeMods.has(spec.mod)) {
-        activeMods.delete(spec.mod);
-      } else {
-        activeMods.add(spec.mod);
+  function resetModifiers(): void {
+    window.clearTimeout(releaseChordTimer);
+    releaseChordTimer = undefined;
+    heldMods.clear();
+    latchedMods.clear();
+    consumedMods.clear();
+    unlatchOnRelease.clear();
+    modDownTs.clear();
+    syncWaylandMods();
+  }
+
+  function pressMod(mod: ModId): void {
+    window.clearTimeout(releaseChordTimer);
+    releaseChordTimer = undefined;
+
+    if (latchedMods.has(mod)) {
+      unlatchOnRelease.add(mod);
+    }
+
+    // Real 2-thumb chord (e.g., holding Ctrl while pressing Alt): mark both consumed so neither sticks on release
+    if (heldMods.size > 0) {
+      for (const h of heldMods) {
+        consumedMods.add(h);
       }
-      syncVisualState();
+      consumedMods.add(mod);
+    }
+
+    heldMods.add(mod);
+    modDownTs.set(mod, Date.now());
+    syncWaylandMods();
+  }
+
+  function releaseMod(mod: ModId): void {
+    if (!heldMods.has(mod)) return;
+
+    const elapsed = Date.now() - (modDownTs.get(mod) ?? 0);
+    const minWait = Math.max(0, 30 - elapsed);
+
+    if (unlatchOnRelease.has(mod)) {
+      unlatchOnRelease.delete(mod);
+      heldMods.delete(mod);
+      latchedMods.delete(mod);
+      consumedMods.delete(mod);
+      syncWaylandMods();
       return;
     }
 
+    if (consumedMods.has(mod)) {
+      consumedMods.delete(mod);
+      heldMods.delete(mod);
+      latchedMods.delete(mod);
+      if (minWait > 0) {
+        window.setTimeout(() => syncWaylandMods(), minWait);
+      } else {
+        syncWaylandMods();
+      }
+      return;
+    }
+
+    // 1-thumb sequential Ctrl+Alt / Alt+Ctrl chord: fire cleanly on release instead of sticking latched
+    const isCtrlAltPair =
+      latchedMods.size === 1 &&
+      ((mod === 'alt' && latchedMods.has('ctrl')) || (mod === 'ctrl' && latchedMods.has('alt')));
+
+    if (isCtrlAltPair) {
+      const other: ModId = mod === 'alt' ? 'ctrl' : 'alt';
+      const finishChord = () => {
+        heldMods.delete(mod);
+        // Release the second modifier first while the first is still DOWN (fires Hyprland bindr)
+        syncWaylandMods();
+        releaseChordTimer = window.setTimeout(() => {
+          latchedMods.delete(other);
+          syncWaylandMods();
+        }, 40);
+      };
+      if (minWait > 0) {
+        releaseChordTimer = window.setTimeout(finishChord, minWait);
+      } else {
+        finishChord();
+      }
+      return;
+    }
+
+    // Solo tap: latch modifier for the next key press (e.g. Ctrl -> C, Ctrl -> Shift -> Z, Sup -> T)
+    heldMods.delete(mod);
+    latchedMods.add(mod);
+    syncWaylandMods();
+  }
+
+  function fireKey(spec: KeySpec): void {
     if (spec.caps) {
       capsOn = !capsOn;
       opts.sendRawKey(spec.keysym, spec.code, true);
@@ -202,8 +301,14 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
       return;
     }
 
-    const modsToHold = Array.from(activeMods).map((id) => MODS[id]);
-    const shifted = activeMods.has('shift');
+    // Any physically held modifier has now participated in a chord -> don't latch when lifted
+    for (const h of heldMods) {
+      consumedMods.add(h);
+    }
+
+    syncWaylandMods();
+
+    const shifted = isModActive('shift');
     const sym =
       shifted && spec.shiftKeysym !== undefined
         ? spec.shiftKeysym
@@ -211,21 +316,18 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
           ? spec.shiftKeysym
           : spec.keysym;
 
-    for (const m of modsToHold) {
-      opts.sendRawKey(m.keysym, m.code, true);
-    }
+    const latchedToRelease = Array.from(latchedMods);
+
     opts.sendRawKey(sym, spec.code, true);
     window.setTimeout(() => {
       opts.sendRawKey(sym, spec.code, false);
-      for (let i = modsToHold.length - 1; i >= 0; i -= 1) {
-        opts.sendRawKey(modsToHold[i].keysym, modsToHold[i].code, false);
+      if (latchedToRelease.length > 0) {
+        for (const m of latchedToRelease) {
+          latchedMods.delete(m);
+        }
+        syncWaylandMods();
       }
     }, 35);
-
-    if (activeMods.size > 0) {
-      activeMods.clear();
-      syncVisualState();
-    }
   }
 
   function buildKeyButton(spec: KeySpec, extraClass = '', scrollable = false): HTMLButtonElement {
@@ -237,7 +339,49 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
       btn.style.flex = `${spec.weight} 1 0`;
     }
 
-    if (spec.mod) modButtons.push({ mod: spec.mod, el: btn });
+    if (spec.mod) {
+      const modId = spec.mod;
+      modButtons.push({ mod: modId, el: btn });
+
+      let lastTouchTs = 0;
+      let mouseActive = false;
+
+      btn.addEventListener(
+        'touchstart',
+        (e) => {
+          e.preventDefault();
+          lastTouchTs = Date.now();
+          btn.classList.add('pressed');
+          pressMod(modId);
+        },
+        { passive: false },
+      );
+      const endTouch = (e: Event) => {
+        e.preventDefault();
+        btn.classList.remove('pressed');
+        releaseMod(modId);
+      };
+      btn.addEventListener('touchend', endTouch, { passive: false });
+      btn.addEventListener('touchcancel', endTouch, { passive: false });
+
+      btn.addEventListener('mousedown', (e) => {
+        if (Date.now() - lastTouchTs < 500) return;
+        e.preventDefault();
+        mouseActive = true;
+        btn.classList.add('pressed');
+        pressMod(modId);
+      });
+      const endMouse = () => {
+        if (!mouseActive) return;
+        mouseActive = false;
+        btn.classList.remove('pressed');
+        releaseMod(modId);
+      };
+      btn.addEventListener('mouseup', endMouse);
+      btn.addEventListener('mouseleave', endMouse);
+      return btn;
+    }
+
     if (spec.caps) capButtonList.push(btn);
     if (spec.shiftLabel) dynamicKeys.push({ spec, el: btn });
 
@@ -250,6 +394,7 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
       let delayTimer: number | undefined;
       let repTimer: number | undefined;
       let held = false;
+      let lastTouchTs = 0;
 
       const stop = () => {
         window.clearTimeout(delayTimer);
@@ -258,8 +403,10 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
         btn.classList.remove('pressed');
       };
 
-      const start = (e: Event) => {
+      const start = (e: Event, isTouch: boolean) => {
+        if (!isTouch && Date.now() - lastTouchTs < 500) return;
         e.preventDefault();
+        if (isTouch) lastTouchTs = Date.now();
         if (held) return;
         held = true;
         btn.classList.add('pressed');
@@ -269,10 +416,10 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
         }, 280);
       };
 
-      btn.addEventListener('touchstart', start, { passive: false });
+      btn.addEventListener('touchstart', (e) => start(e, true), { passive: false });
       btn.addEventListener('touchend', stop);
       btn.addEventListener('touchcancel', stop);
-      btn.addEventListener('mousedown', start);
+      btn.addEventListener('mousedown', (e) => start(e, false));
       btn.addEventListener('mouseup', stop);
       btn.addEventListener('mouseleave', stop);
     } else {
@@ -301,6 +448,11 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
 
     return btn;
   }
+
+  window.addEventListener('blur', resetModifiers);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') resetModifiers();
+  });
 
   // Row 0: pinned Esc | scrollable F1-F12 + Nav keys | pinned Close
   const topBar = document.createElement('div');

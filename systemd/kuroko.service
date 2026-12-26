@@ -1,0 +1,15 @@
+[Unit]
+Description=Kuroko — Invisible Stagehand for Arch Linux & Hyprland
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/kuroko
+Restart=always
+RestartSec=2
+Environment="PATH=%h/.gemini/antigravity-cli/bin:%h/.opencode/bin:%h/.npm-global/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="RUST_LOG=kuroko=info,tower_http=warn"
+
+[Install]
+WantedBy=default.target

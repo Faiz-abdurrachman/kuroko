@@ -211,6 +211,7 @@ function renderShell(): void {
   // Screen-First default
   let activeTab: ActiveTab = 'screen';
   let activeWsId = 1;
+  let dualActive = false;
   let termCtrl: TerminalController | null = null;
   let screenCtrl: ScreenController | null = null;
   const voice = createVoiceListener();
@@ -229,7 +230,7 @@ function renderShell(): void {
           </div>
         </div>
         <div class="topbar-right">
-          <button id="top-context" type="button" class="btn sm mono">WS 1</button>
+          <button id="top-context" type="button" class="btn sm mono" title="Mode layar Mirror / Dual">WS 1 ▾</button>
           <button id="top-refresh" type="button" class="btn sm" title="Refresh" aria-label="Refresh">${REFRESH_SVG}</button>
           <button id="top-rotate" type="button" class="btn sm" title="Landscape / Portrait">⤢</button>
         </div>
@@ -247,14 +248,17 @@ function renderShell(): void {
   const rotateBtn = document.getElementById('top-rotate') as HTMLButtonElement;
   const tabBtns = appEl.querySelectorAll<HTMLButtonElement>('.tab-btn');
 
-  function updateContextButton(wsId?: number): void {
+  function updateContextButton(wsId?: number, isDual?: boolean): void {
     if (wsId !== undefined) activeWsId = wsId;
+    if (isDual !== undefined) dualActive = isDual;
     if (activeTab === 'term') {
       contextBtn.textContent = `${termCtrl?.getCurrentSession() || 'vibe'} ▾`;
+      contextBtn.classList.remove('dual-pill');
       contextBtn.disabled = false;
     } else {
-      contextBtn.textContent = `WS ${activeWsId}`;
-      contextBtn.disabled = true;
+      contextBtn.textContent = dualActive ? `Dual · ${activeWsId} ▾` : `WS ${activeWsId} ▾`;
+      contextBtn.classList.toggle('dual-pill', dualActive);
+      contextBtn.disabled = false;
     }
   }
 
@@ -300,11 +304,18 @@ function renderShell(): void {
 
       case 'hypr':
         try {
-          const res = await api<HyprActionResponse>('/api/hypr/action', {
+          const res = await api<
+            HyprActionResponse & { dual_active?: boolean; laptop_ws_id?: number | null }
+          >('/api/hypr/action', {
             method: 'POST',
             body: JSON.stringify({ action: intent.action, arg: intent.arg }),
           });
-          screenCtrl?.updateWorkspaces(res.active_id, res.workspaces);
+          screenCtrl?.updateWorkspaces(
+            res.active_id,
+            res.workspaces,
+            res.dual_active,
+            res.laptop_ws_id,
+          );
           showToast(res.label);
         } catch (e) {
           showToast(`"${text}" — ${(e as Error).message}`);
@@ -314,7 +325,7 @@ function renderShell(): void {
   }
 
   screenCtrl = createScreenPanel({
-    onWorkspaceChange: (wsId) => updateContextButton(wsId),
+    onWorkspaceChange: (wsId, isDual) => updateContextButton(wsId, isDual),
   });
   screenCtrl.mount(document.getElementById('panel-screen')!);
 
@@ -343,6 +354,7 @@ function renderShell(): void {
 
   contextBtn.addEventListener('click', () => {
     if (activeTab === 'term') termCtrl?.openMenu();
+    else screenCtrl?.openDisplayMenu();
   });
 
   refreshBtn.addEventListener('click', () => {

@@ -610,10 +610,10 @@ body.kbd-open .mic-btn {
 
 /* Term Options Popover (sessions + keys toggle + font) */
 .popover-backdrop {
-  position: absolute;
+  position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.55);
-  z-index: 40;
+  z-index: 130;
   display: flex;
   justify-content: flex-end;
   align-items: flex-start;
@@ -625,8 +625,10 @@ body.kbd-open .mic-btn {
 }
 
 .popover-menu {
-  width: 230px;
+  width: 248px;
   max-width: calc(100vw - 24px);
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -645,6 +647,16 @@ body.kbd-open .mic-btn {
   padding: 2px 4px;
 }
 
+.popover-meta {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 9px;
+}
+
 .popover-list {
   display: flex;
   flex-direction: column;
@@ -654,6 +666,19 @@ body.kbd-open .mic-btn {
 .popover-row {
   display: flex;
   gap: 6px;
+}
+
+.popover-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.popover-presets .popover-item {
+  text-align: center;
+  padding: 0 4px;
+  font-size: 11.5px;
+  min-height: 34px;
 }
 
 .popover-item {
@@ -675,6 +700,30 @@ body.kbd-open .mic-btn {
   color: var(--ink-on-light);
   border-color: transparent;
   font-weight: 650;
+}
+
+.btn.dual-pill {
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.12);
+}
+
+.ws-pill.on-laptop {
+  position: relative;
+  border-style: dashed;
+  border-color: rgba(134, 239, 172, 0.5);
+  color: var(--text);
+}
+
+.ws-pill.on-laptop::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--green);
 }
 
 /* Screen (Hyprland VNC) Panel */

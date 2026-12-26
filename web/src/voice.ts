@@ -114,7 +114,16 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
       : { type: 'hypr', action: 'open_terminal' };
   }
 
-  // 4. Move active window to workspace (number, empty, left, right)
+  // 4. Dual screen & move active window to workspace (number, empty, left, right)
+  if (/tukar\s+layar|swap\s+(screen|layar)/.test(t)) {
+    return { type: 'hypr', action: 'swap_screens' };
+  }
+  if (/(kirim|lempar|pindah)\s+(jendela|window|aplikasi)\s+(ke\s+)?laptop/.test(t)) {
+    return { type: 'hypr', action: 'push_to_laptop' };
+  }
+  if (/(tarik|ambil|pindah)\s+(jendela|window|aplikasi)\s+(ke\s+)?(hp|phone)/.test(t)) {
+    return { type: 'hypr', action: 'pull_from_laptop' };
+  }
   if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(t)) {
     const num = extractWorkspaceNumber(t);
     if (num) return { type: 'hypr', action: 'move_ws_goto', arg: num };

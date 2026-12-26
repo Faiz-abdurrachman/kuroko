@@ -11,6 +11,9 @@ const KBD_SVG =
 
 const ZOOM_STEPS = [1.0, 1.5, 2.0, 2.6, 3.2];
 
+export type DisplayMode = 'mirror' | 'dual';
+export type DisplayPreset = 'hd' | 'laptop' | 'portrait';
+
 interface WorkspaceItem {
   id: number;
   name: string;
@@ -20,6 +23,8 @@ interface WorkspaceItem {
 
 interface HyprStateResponse {
   active_id: number;
+  laptop_ws_id?: number | null;
+  dual_active?: boolean;
   active_title: string;
   workspaces: WorkspaceItem[];
 }
@@ -28,7 +33,19 @@ interface HyprActionResponse {
   ok: boolean;
   label: string;
   active_id: number;
+  laptop_ws_id?: number | null;
+  dual_active?: boolean;
   workspaces: WorkspaceItem[];
+}
+
+interface VncStatusResponse {
+  running: boolean;
+  port: number;
+  mode: DisplayMode;
+  preset: DisplayPreset;
+  output: string | null;
+  width: number;
+  height: number;
 }
 
 interface InternalRfb extends RFB {
@@ -42,12 +59,18 @@ export interface ScreenController {
   mount(container: HTMLElement): void;
   onActivate(): void;
   onDeactivate(): void;
+  openDisplayMenu(): void;
   refreshWorkspaces(): Promise<void>;
-  updateWorkspaces(activeId: number, workspaces: WorkspaceItem[]): void;
+  updateWorkspaces(
+    activeId: number,
+    workspaces: WorkspaceItem[],
+    dualActive?: boolean,
+    laptopWsId?: number | null,
+  ): void;
 }
 
 export function createScreenPanel(opts: {
-  onWorkspaceChange: (activeId: number) => void;
+  onWorkspaceChange: (activeId: number, dualActive: boolean, laptopWsId: number | null) => void;
 }): ScreenController {
   let rfb: InternalRfb | null = null;
   let hostEl: HTMLElement | null = null;
@@ -55,6 +78,8 @@ export function createScreenPanel(opts: {
   let overlayEl: HTMLElement | null = null;
   let overlayTextEl: HTMLElement | null = null;
   let wsStripEl: HTMLElement | null = null;
+  let displayMenuBackdropEl: HTMLElement | null = null;
+  let renderDisplayMenuFn: (() => void) | null = null;
   let camHud: CameraHudController | null = null;
   let scroller: SmoothScroller | null = null;
   let micBtnEl: HTMLButtonElement | null = null;
@@ -63,8 +88,12 @@ export function createScreenPanel(opts: {
   let closeLaptopKbdFn: (() => void) | null = null;
 
   let activeWs = 1;
+  let laptopWsId: number | null = null;
+  let displayMode: DisplayMode = 'mirror';
+  let displayPreset: DisplayPreset = 'hd';
   let workspaces: WorkspaceItem[] = [];
   let connecting = false;
+  let switchingMode = false;
 
   // Virtual Trackpad & Camera Zoom/Pan state
   let fbW = 1366;
@@ -411,14 +440,17 @@ export function createScreenPanel(opts: {
     wsStripEl.appendChild(prevBtn);
 
     const ids = new Set<number>([activeWs, ...workspaces.map((w) => w.id)]);
+    if (laptopWsId !== null && laptopWsId > 0) ids.add(laptopWsId);
     const sorted = Array.from(ids).sort((a, b) => a - b);
 
     for (const id of sorted) {
       const pill = document.createElement('button');
       pill.type = 'button';
-      pill.className = `ws-pill${id === activeWs ? ' active' : ''}`;
+      const isLaptop = displayMode === 'dual' && laptopWsId === id && id !== activeWs;
+      pill.className = `ws-pill${id === activeWs ? ' active' : ''}${isLaptop ? ' on-laptop' : ''}`;
       pill.textContent = String(id);
-      pill.addEventListener('click', () => void dispatchHypr('ws_goto', String(id)));
+      if (isLaptop) pill.title = `WS ${id} aktif di Laptop`;
+      pill.addEventListener('click', () => void dispatchHypr('ws_goto', String(id), isLaptop));
       wsStripEl.appendChild(pill);
     }
 
@@ -439,28 +471,52 @@ export function createScreenPanel(opts: {
     wsStripEl.appendChild(nextBtn);
   }
 
-  async function dispatchHypr(action: string, arg?: string): Promise<void> {
+  function applyHyprState(
+    nextActiveId: number,
+    nextWorkspaces: WorkspaceItem[],
+    dualActive?: boolean,
+    nextLaptopWs?: number | null,
+  ): void {
+    activeWs = nextActiveId;
+    workspaces = nextWorkspaces;
+    if (dualActive !== undefined) {
+      displayMode = dualActive ? 'dual' : 'mirror';
+    }
+    if (nextLaptopWs !== undefined) {
+      laptopWsId = nextLaptopWs;
+    } else if (displayMode === 'mirror') {
+      laptopWsId = null;
+    }
+    opts.onWorkspaceChange(activeWs, displayMode === 'dual', laptopWsId);
+    renderWorkspaces();
+    renderDisplayMenuFn?.();
+  }
+
+  async function dispatchHypr(
+    action: string,
+    arg?: string,
+    announceLabel = false,
+  ): Promise<HyprActionResponse | null> {
     try {
       const res = await api<HyprActionResponse>('/api/hypr/action', {
         method: 'POST',
         body: JSON.stringify({ action, arg }),
       });
-      activeWs = res.active_id;
-      workspaces = res.workspaces;
-      opts.onWorkspaceChange(activeWs);
-      renderWorkspaces();
+      applyHyprState(res.active_id, res.workspaces, res.dual_active, res.laptop_ws_id ?? null);
+      if (announceLabel && res.label) {
+        showToast(res.label);
+      }
+      return res;
     } catch (e) {
       showToast((e as Error).message);
+      return null;
     }
   }
 
   async function refreshWorkspaces(): Promise<void> {
     try {
       const st = await api<HyprStateResponse>('/api/hypr/state');
-      activeWs = st.active_id;
-      workspaces = st.workspaces;
-      opts.onWorkspaceChange(activeWs);
-      renderWorkspaces();
+      applyHyprState(st.active_id, st.workspaces, st.dual_active, st.laptop_ws_id ?? null);
     } catch {
       // ignore momentarily
     }
@@ -471,6 +527,7 @@ export function createScreenPanel(opts: {
     scroller?.cancel();
     closeLaptopKbdFn?.();
     camHud?.close();
+    displayMenuBackdropEl?.classList.add('hidden');
     if (rfb) {
       try {
         rfb.disconnect();
@@ -489,7 +546,11 @@ export function createScreenPanel(opts: {
     if (overlayTextEl) overlayTextEl.textContent = 'Menghubungkan layar...';
 
     try {
-      await api('/api/vnc/start', { method: 'POST' });
+      const st = await api<VncStatusResponse>('/api/vnc/start', { method: 'POST' });
+      displayMode = st.mode;
+      displayPreset = st.preset;
+      opts.onWorkspaceChange(activeWs, displayMode === 'dual', laptopWsId);
+      renderDisplayMenuFn?.();
     } catch (e) {
       connecting = false;
       if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
@@ -521,14 +582,59 @@ export function createScreenPanel(opts: {
       client.addEventListener('disconnect', () => {
         connecting = false;
         rfb = null;
-        overlayEl?.classList.remove('hidden');
-        if (overlayTextEl) overlayTextEl.textContent = 'Layar terputus';
+        if (!switchingMode) {
+          overlayEl?.classList.remove('hidden');
+          if (overlayTextEl) overlayTextEl.textContent = 'Layar terputus';
+        }
       });
 
       rfb = client;
     } catch (e) {
       connecting = false;
       if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+    }
+  }
+
+  async function setDisplayMode(nextMode: DisplayMode, nextPreset?: DisplayPreset): Promise<void> {
+    if (switchingMode) return;
+    switchingMode = true;
+    displayMenuBackdropEl?.classList.add('hidden');
+    overlayEl?.classList.remove('hidden');
+    if (overlayTextEl) {
+      overlayTextEl.textContent =
+        nextMode === 'dual' ? 'Menyiapkan layar terpisah...' : 'Kembali ke mode Mirror...';
+    }
+
+    if (rfb) {
+      try {
+        rfb.disconnect();
+      } catch {
+        // ignore
+      }
+      rfb = null;
+    }
+    connecting = false;
+
+    try {
+      const st = await api<VncStatusResponse>('/api/vnc/mode', {
+        method: 'POST',
+        body: JSON.stringify({ mode: nextMode, preset: nextPreset }),
+      });
+      displayMode = st.mode;
+      displayPreset = st.preset;
+      resetZoom();
+      await refreshWorkspaces();
+      switchingMode = false;
+      await connect();
+      showToast(
+        st.mode === 'dual'
+          ? `Dual aktif (${st.width}×${st.height})`
+          : 'Mode Mirror (Layar Laptop)',
+      );
+    } catch (e) {
+      switchingMode = false;
+      showToast((e as Error).message);
+      await connect();
     }
   }
 
@@ -951,6 +1057,106 @@ export function createScreenPanel(opts: {
       }
     });
 
+    // Display Mode Popover (Mirror vs Dual independent virtual screen + resolution presets)
+    displayMenuBackdropEl = document.createElement('div');
+    displayMenuBackdropEl.className = 'popover-backdrop hidden';
+    displayMenuBackdropEl.addEventListener('click', (e) => {
+      if (e.target === displayMenuBackdropEl) {
+        displayMenuBackdropEl?.classList.add('hidden');
+      }
+    });
+
+    const menuEl = document.createElement('div');
+    menuEl.className = 'popover-menu';
+    displayMenuBackdropEl.appendChild(menuEl);
+    container.appendChild(displayMenuBackdropEl);
+
+    const renderDisplayMenu = () => {
+      menuEl.innerHTML = '';
+
+      const modeLabel = document.createElement('div');
+      modeLabel.className = 'popover-label';
+      modeLabel.textContent = 'Mode Layar';
+
+      const modeList = document.createElement('div');
+      modeList.className = 'popover-list';
+
+      const mirrorBtn = document.createElement('button');
+      mirrorBtn.type = 'button';
+      mirrorBtn.className = `popover-item${displayMode === 'mirror' ? ' active' : ''}`;
+      mirrorBtn.textContent =
+        displayMode === 'mirror' ? '✓ Mirror · Layar Laptop' : 'Mirror · Layar Laptop';
+      mirrorBtn.addEventListener('click', () => void setDisplayMode('mirror'));
+
+      const dualBtn = document.createElement('button');
+      dualBtn.type = 'button';
+      dualBtn.className = `popover-item${displayMode === 'dual' ? ' active' : ''}`;
+      dualBtn.textContent =
+        displayMode === 'dual' ? '✓ Dual · Layar Terpisah' : 'Dual · Layar Terpisah';
+      dualBtn.addEventListener('click', () => void setDisplayMode('dual', displayPreset));
+
+      modeList.append(mirrorBtn, dualBtn);
+      menuEl.append(modeLabel, modeList);
+
+      const presetLabel = document.createElement('div');
+      presetLabel.className = 'popover-label';
+      presetLabel.textContent = 'Resolusi Layar HP (Dual)';
+
+      const presetRow = document.createElement('div');
+      presetRow.className = 'popover-presets';
+
+      const presets: Array<{ id: DisplayPreset; label: string; title: string }> = [
+        { id: 'hd', label: 'HD 720p', title: '1280×720 Landscape' },
+        { id: 'laptop', label: 'Laptop', title: 'Sama rasio laptop (1366×768)' },
+        { id: 'portrait', label: 'Portrait', title: '540×960 layar HP berdiri' },
+      ];
+      for (const p of presets) {
+        const pb = document.createElement('button');
+        pb.type = 'button';
+        pb.className = `popover-item${displayMode === 'dual' && displayPreset === p.id ? ' active' : ''}`;
+        pb.textContent = p.label;
+        pb.title = p.title;
+        pb.addEventListener('click', () => void setDisplayMode('dual', p.id));
+        presetRow.appendChild(pb);
+      }
+      menuEl.append(presetLabel, presetRow);
+
+      if (displayMode === 'dual') {
+        const meta = document.createElement('div');
+        meta.className = 'popover-meta';
+        meta.textContent = `Laptop: WS ${laptopWsId ?? '?'}  ·  HP: WS ${activeWs}`;
+        menuEl.appendChild(meta);
+
+        const actLabel = document.createElement('div');
+        actLabel.className = 'popover-label';
+        actLabel.textContent = 'Aksi Dual Layar';
+
+        const actList = document.createElement('div');
+        actList.className = 'popover-list';
+
+        const mkAct = (label: string, action: string) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'popover-item';
+          b.textContent = label;
+          b.addEventListener('click', () => {
+            displayMenuBackdropEl?.classList.add('hidden');
+            void dispatchHypr(action, undefined, true);
+          });
+          return b;
+        };
+
+        actList.append(
+          mkAct('⇄ Tukar Layar', 'swap_screens'),
+          mkAct('← Kirim Window ke Laptop', 'push_to_laptop'),
+          mkAct('→ Tarik Window dari Laptop', 'pull_from_laptop'),
+        );
+        menuEl.append(actLabel, actList);
+      }
+    };
+    renderDisplayMenuFn = renderDisplayMenu;
+
+    renderDisplayMenu();
     renderWorkspaces();
   }
 
@@ -963,12 +1169,17 @@ export function createScreenPanel(opts: {
     onDeactivate() {
       disconnect();
     },
+    openDisplayMenu() {
+      if (!displayMenuBackdropEl) return;
+      renderDisplayMenuFn?.();
+      displayMenuBackdropEl.classList.toggle('hidden');
+      if (!displayMenuBackdropEl.classList.contains('hidden')) {
+        void refreshWorkspaces();
+      }
+    },
     refreshWorkspaces,
-    updateWorkspaces(activeId, list) {
-      activeWs = activeId;
-      workspaces = list;
-      opts.onWorkspaceChange(activeWs);
-      renderWorkspaces();
+    updateWorkspaces(activeId, list, dualActive, nextLaptopWs) {
+      applyHyprState(activeId, list, dualActive, nextLaptopWs);
     },
   };
 }

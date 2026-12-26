@@ -67,7 +67,7 @@ Execute a Hyprland workspace, window, shortcut, clipboard-paste, or live-bind ac
   { "action": "ws_goto", "arg": "2" }
   ```
 - **Supported `action` values**:
-  - **Workspaces**: `ws_next`, `ws_prev`, `ws_empty`, `ws_goto` (`arg`: workspace number), `move_ws_next`, `move_ws_prev`
+  - **Workspaces**: `ws_next`, `ws_prev`, `ws_empty`, `ws_goto` (`arg`: `1..10`), `move_ws_next`, `move_ws_prev`, `move_ws_goto` (`arg`: `1..10`), `move_ws_empty`
   - **Window Focus & Management**: `focus_left`, `focus_right`, `focus_up`, `focus_down`, `cycle_window`, `fullscreen`, `toggle_floating`, `scratchpad`, `close_window`
   - **App Launchers (resolved dynamically via `hyprctl binds -j`)**: `open_terminal`, `open_browser`, `open_editor`, `open_files`, `app_launcher`, `show_tmux` (`arg`: tmux session name)
   - **Audio & Lock**: `vol_up`, `vol_down`, `vol_mute`, `lock`, `agy_voice`

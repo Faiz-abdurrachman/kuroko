@@ -215,6 +215,9 @@ function renderShell(): void {
   let screenCtrl: ScreenController | null = null;
   const voice = createVoiceListener();
 
+  const REFRESH_SVG =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+
   appEl.innerHTML = `
     <div class="shell">
       <header class="topbar">
@@ -227,6 +230,7 @@ function renderShell(): void {
         </div>
         <div class="topbar-right">
           <button id="top-context" type="button" class="btn sm mono">WS 1</button>
+          <button id="top-refresh" type="button" class="btn sm" title="Refresh" aria-label="Refresh">${REFRESH_SVG}</button>
           <button id="top-rotate" type="button" class="btn sm" title="Landscape / Portrait">⤢</button>
         </div>
       </header>
@@ -239,6 +243,7 @@ function renderShell(): void {
 
   const dotEl = document.getElementById('top-dot')!;
   const contextBtn = document.getElementById('top-context') as HTMLButtonElement;
+  const refreshBtn = document.getElementById('top-refresh') as HTMLButtonElement;
   const rotateBtn = document.getElementById('top-rotate') as HTMLButtonElement;
   const tabBtns = appEl.querySelectorAll<HTMLButtonElement>('.tab-btn');
 
@@ -340,8 +345,30 @@ function renderShell(): void {
     if (activeTab === 'term') termCtrl?.openMenu();
   });
 
+  refreshBtn.addEventListener('click', () => {
+    window.location.reload();
+  });
+
   rotateBtn.addEventListener('click', () => {
     void setLandscapeLock(!lockedLandscape, rotateBtn, () => termCtrl?.fit());
+  });
+
+  const currentScriptSrc =
+    document
+      .querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/"]')
+      ?.getAttribute('src') ?? null;
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !currentScriptSrc) return;
+    void fetch('/', { cache: 'no-store', credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.text() : ''))
+      .then((html) => {
+        const match = html.match(/src="(\/assets\/[^"]+\.js)"/);
+        if (match && match[1] && match[1] !== currentScriptSrc) {
+          window.location.reload();
+        }
+      })
+      .catch(() => {});
   });
 }
 

@@ -39,7 +39,7 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 | **Backend Server** | **Rust** (Edition 2024) | Single-binary HTTP/WebSocket daemon (`axum 0.8`, `tokio`, `rust-embed`, `tower-http`, `portable-pty`, `sysinfo`) |
 | **Security & Auth** | **Rust** (`hmac`, `sha2`, `subtle`, `rand`) | Constant-time PIN check, 5-attempt lockout rate limiter, 30-day HMAC-SHA256 `HttpOnly` session cookies |
 | **Mobile PWA** | **TypeScript 5.8** (Strict ESM, bundled by **Vite 6**) | Screen-first touch controller, virtual trackpad/pinch gesture engine, WebAudio PCM downsampler, voice command parser |
-| **Desktop Stream** | **noVNC 1.7** + **wayvnc** | On-demand Wayland framebuffer stream + real `zwp-virtual-keyboard` key injection (auto-stops when closed) |
+| **Desktop Stream** | **noVNC** + **SafeH264Decoder** + **wayvnc (`--gpu`)** | Zero-copy DMA-BUF + VA-API hardware H.264 video stream up to 60 FPS (auto-fallback to Tight JPEG) + `zwp-virtual-keyboard` key injection |
 | **Web Terminal** | **xterm.js 5.5** + **tmux** | Bidirectional PTY WebSocket bridge with `FitAddon`, clickable links, and transparent laptop↔phone `tmux` sync |
 | **Styling & Mobile UX** | **CSS3** (Custom Properties, `dvh`, `env(safe-area-inset-*)`) | Dark zero-clutter layout, iOS Safari keyboard `visualViewport` adaptation, CSS `force-landscape` lock, double-tap zoom guard |
 | **Desktop & Audio** | **Hyprland** (`hyprctl`), **wl-clipboard** (`wl-copy`), **PipeWire** (`pactl`, `pw-cat`, `pw-link`) | Live workspace switcher, dynamic `hyprctl binds -j` keybind execution, isolated `Audio/Source/Virtual` mic sink |
@@ -50,8 +50,9 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 
 ## Core Features
 
-### 1. Screen-First Live Desktop & Virtual Trackpad
-- Opens immediately into your live Hyprland desktop (`Screen` tab) and launches `wayvnc` on demand (terminates it when you leave the tab so idle overhead stays near zero).
+### 1. Screen-First Live Desktop, GPU H.264 Streaming & Virtual Trackpad
+- Opens immediately into your live Hyprland desktop (`Screen` tab) and launches `wayvnc --gpu` on demand (terminates it when you leave the tab so idle overhead stays near zero).
+- **Hardware H.264 Streaming + Stream Quality Presets**: Streams via zero-copy DMA-BUF + GPU VA-API `open-h264` decoded natively by WebCodecs on iPhone/Android (hardened by `SafeH264Decoder` against iOS Safari deadlocks & decoder-slot leaks). Switch live inside **`WS ▾`** between **`Hemat`** (~1.3 Mbps · 30fps), **`Smooth`** (~2.5 Mbps · 60fps default), **`Tajam`** (~7.8 Mbps · 60fps), or **`JPEG`** compatibility mode.
 - **Virtual Trackpad + Pinch-Zoom** instead of clumsy raw touch coordinates:
 
 | Gesture | Action |

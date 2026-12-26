@@ -93,17 +93,17 @@ Execute a Hyprland workspace, window, shortcut, clipboard-paste, or live-bind ac
 ## Screen Streaming (WayVNC & Dual Display)
 
 ### `GET /api/vnc/status`
-Return `wayvnc` status, active `mode` (`"mirror"` | `"dual"`), `preset` (`"hd"` | `"laptop"` | `"portrait"`), `output`, `width`, and `height`.
+Return `wayvnc` status, active `mode` (`"mirror"` | `"dual"`), `preset` (`"hd"` | `"laptop"` | `"portrait"`), `quality` (`"eco"` | `"smooth"` | `"sharp"` | `"compat"`), `gpu_active`, `max_fps`, `output`, `width`, and `height`.
 
 ### `POST /api/vnc/start`
-Spawn `wayvnc --render-cursor --max-fps=30 -o <output> 127.0.0.1 <vnc_port>` if not already running and wait until ready.
+Spawn `wayvnc --gpu --render-cursor --max-fps=<30|60> -o <output> 127.0.0.1 <vnc_port>` (automatically falling back to CPU mode if VA-API/DRM is unavailable) and wait until ready.
 
 ### `POST /api/vnc/mode`
-Switch between **Mirror** (primary laptop output) and **Dual** (independent Hyprland headless output `kuroko-phone`) and/or resize resolution preset (`hd` = `1280×720`, `laptop` = primary native, `portrait` = `540×960`).
+Switch between **Mirror** (primary laptop output) and **Dual** (independent Hyprland headless output `kuroko-phone`), resize resolution preset (`hd` = `1280×720`, `laptop` = primary native, `portrait` = `540×960`), and/or change stream quality (`eco`: ~1.3 Mbps 30fps GPU H.264, `smooth`: ~2.5 Mbps 60fps GPU H.264, `sharp`: ~7.8 Mbps 60fps GPU H.264, `compat`: CPU Tight JPEG 30fps). All fields are optional.
 
 - **Body**:
   ```json
-  { "mode": "dual", "preset": "hd" }
+  { "mode": "dual", "preset": "hd", "quality": "smooth" }
   ```
 - **Response**:
   ```json
@@ -112,6 +112,9 @@ Switch between **Mirror** (primary laptop output) and **Dual** (independent Hypr
     "port": 5900,
     "mode": "dual",
     "preset": "hd",
+    "quality": "smooth",
+    "gpu_active": true,
+    "max_fps": 60,
     "output": "kuroko-phone",
     "width": 1280,
     "height": 720
@@ -122,7 +125,7 @@ Switch between **Mirror** (primary laptop output) and **Dual** (independent Hypr
 Terminate the managed `wayvnc` child process.
 
 ### `WS /ws/vnc`
-Binary WebSocket-to-TCP bridge forwarding raw RFB protocol frames to `127.0.0.1:<vnc_port>` (consumed by `noVNC`).
+Binary WebSocket-to-TCP bridge (`TCP_NODELAY`, 128 KB read buffer) forwarding raw RFB / Open-H.264 protocol frames to `127.0.0.1:<vnc_port>` (consumed by `noVNC` + `SafeH264Decoder`).
 
 ---
 

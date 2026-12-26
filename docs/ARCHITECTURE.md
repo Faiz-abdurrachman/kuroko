@@ -31,11 +31,20 @@ Instead of hardcoding socket names or requiring service restarts after every log
 Running a VNC server continuously wastes CPU/GPU cycles on an idle laptop. Kuroko spawns `wayvnc` strictly on demand:
 
 1. When the phone enters the `Screen` tab, the frontend calls `POST /api/vnc/start`.
-2. `vnc_start()` verifies if `wayvnc` is already listening on `127.0.0.1:<vnc_port>` (default `5900`). If not, it spawns `wayvnc --render-cursor 127.0.0.1 <vnc_port>` with the discovered Wayland environment and polls TCP readiness (up to 3 seconds).
-3. The phone connects via WebSocket to `/ws/vnc`, which opens a local `TcpStream` to `127.0.0.1:<vnc_port>` and proxies binary RFB frames bidirectionally via `tokio::select!`.
+2. `vnc_start()` verifies if `wayvnc` is already listening on `127.0.0.1:<vnc_port>` (default `5900`). If not, it spawns `wayvnc --gpu --render-cursor --max-fps=<30|60> -o <output> 127.0.0.1 <vnc_port>` with the discovered Wayland environment (automatically falling back to CPU mode if DRM/VA-API is unavailable) and polls TCP readiness.
+3. The phone connects via WebSocket to `/ws/vnc` over a `TCP_NODELAY` listener (`NoDelayListener` in `src/main.rs`), which opens a `TCP_NODELAY` `TcpStream` to `127.0.0.1:<vnc_port>` and proxies binary RFB/H.264 frames using a 128 KB buffer via `tokio::select!`.
 4. Switching away from the `Screen` tab triggers `POST /api/vnc/stop` (and daemon shutdown kills the child process cleanly via `AppState::cleanup()`).
 
 Because `wayvnc` binds exclusively to `127.0.0.1`, VNC is never directly reachable over the network—every connection must pass through Kuroko's authenticated `/ws/vnc` route over Tailscale.
+
+### Zero-Copy GPU H.264 Video & Hardened WebCodecs (`web/src/h264_safe.ts`)
+
+CPU-only RFB Tight/JPEG tiles saturate 2.4 GHz WiFi (~64 Mbps during video/scrolling) and stall frame pacing. With `--gpu`, `wayvnc` captures Wayland frames via DMA-BUF (`ext-image-copy-capture`) and encodes `open-h264` directly on the GPU (`h264_vaapi` on AMD/Intel), cutting bandwidth ~7.6× (~2.5 Mbps @ 60 FPS in `Smooth` mode, ~1.3 Mbps @ 30 FPS in `Eco` mode) while offloading decoding to the phone's hardware `VideoDecoder` (WebCodecs).
+
+To avoid upstream `@novnc/novnc 1.6.0` WebCodecs freezes on iOS Safari, `web/src/h264_safe.ts` replaces `client._decoders[50]` with `SafeH264Decoder`:
+- Fixes the upstream `self._profileIdc` typo leaking SPS headers across contexts.
+- Calls `VideoDecoder.close()` on every context reset, eviction, or disconnect so iOS Safari's strict hardware decoder slot limit is never exhausted across Dual/Portrait resizes.
+- Eliminates render-queue deadlocks (noVNC PR #2074) by draining dropped timestamps, resolving queued promises on decode errors or 2.5s WebKit silent-swallow timeouts, guarding `Display._scanRenderQ` against null frames, and auto-falling back to `compat` (Tight JPEG) on repeated fatal WebCodecs faults.
 
 ### Dual Independent Display (Extend Mode)
 
@@ -43,8 +52,8 @@ When switched to **Dual** mode via `POST /api/vnc/mode`, Kuroko turns your phone
 
 1. Creates a native Hyprland headless monitor (`hyprctl output create headless kuroko-phone`) and sizes it live to the selected preset (`hd`: `1280×720`, `laptop`: native primary resolution, `portrait`: `540×960`) positioned beside the primary panel.
 2. Assigns `kuroko-phone` to a non-conflicting positive workspace (`1..=10`) while guarding `eDP-1` so the laptop stays on its current workspace untouched.
-3. Restarts `wayvnc` bound strictly to `-o kuroko-phone` so frame capture and pointer coordinates stay isolated to the phone display.
-4. All phone workspace switches use `moveworkspacetomonitor <N> kuroko-phone` + `focusmonitor kuroko-phone` + `workspace <N>`, and dedicated actions (`swap_screens`, `push_to_laptop`, `pull_from_laptop`) exchange workspaces or active windows between displays. Switching back to **Mirror** or shutting down `kuroko` cleanly removes `kuroko-phone` via `hyprctl output remove kuroko-phone`.
+3. Restarts `wayvnc --gpu` bound strictly to `-o kuroko-phone` so zero-copy H.264 capture and pointer coordinates stay isolated to the phone display.
+4. All phone workspace switches use `moveworkspacetomonitor "<N> kuroko-phone"` + `focusmonitor kuroko-phone` + `workspace <N>`, and dedicated actions (`swap_screens`, `push_to_laptop`, `pull_from_laptop`) exchange workspaces or active windows between displays. Switching back to **Mirror** or shutting down `kuroko` cleanly removes `kuroko-phone` via `hyprctl output remove kuroko-phone`.
 
 ---
 

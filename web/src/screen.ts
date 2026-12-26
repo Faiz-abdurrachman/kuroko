@@ -1,0 +1,710 @@
+import RFB from '@novnc/novnc';
+import { api, showToast, wsUrl } from './api';
+import { createVirtualMicStreamer } from './mic_stream';
+import { MIC_SVG, STOP_SVG } from './voice';
+
+interface WorkspaceItem {
+  id: number;
+  name: string;
+  windows: number;
+  last_title: string;
+}
+
+interface HyprStateResponse {
+  active_id: number;
+  active_title: string;
+  workspaces: WorkspaceItem[];
+}
+
+interface HyprActionResponse {
+  ok: boolean;
+  label: string;
+  active_id: number;
+  workspaces: WorkspaceItem[];
+}
+
+interface InternalRfb extends RFB {
+  _fbWidth?: number;
+  _fbHeight?: number;
+  _display?: { _scale?: number };
+  _sendMouse?: (x: number, y: number, mask: number) => void;
+}
+
+export interface ScreenController {
+  mount(container: HTMLElement): void;
+  onActivate(): void;
+  onDeactivate(): void;
+  refreshWorkspaces(): Promise<void>;
+  updateWorkspaces(activeId: number, workspaces: WorkspaceItem[]): void;
+}
+
+export function createScreenPanel(opts: {
+  onWorkspaceChange: (activeId: number) => void;
+}): ScreenController {
+  let rfb: InternalRfb | null = null;
+  let hostEl: HTMLElement | null = null;
+  let touchLayerEl: HTMLElement | null = null;
+  let overlayEl: HTMLElement | null = null;
+  let overlayTextEl: HTMLElement | null = null;
+  let wsStripEl: HTMLElement | null = null;
+  let zoomBadgeEl: HTMLButtonElement | null = null;
+  let micBtnEl: HTMLButtonElement | null = null;
+  let typeInputEl: HTMLInputElement | null = null;
+
+  let activeWs = 1;
+  let workspaces: WorkspaceItem[] = [];
+  let connecting = false;
+
+  // Virtual Trackpad & Pinch-Zoom state
+  let fbW = 1366;
+  let fbH = 768;
+  let cursorX = 683;
+  let cursorY = 384;
+  let zoom = 1;
+  let panX = 0;
+  let panY = 0;
+
+  const virtualMic = createVirtualMicStreamer();
+
+  function sendPointer(x: number, y: number, mask: number): void {
+    if (!rfb || !rfb._sendMouse) return;
+    if (rfb._fbWidth && rfb._fbHeight) {
+      fbW = rfb._fbWidth;
+      fbH = rfb._fbHeight;
+    }
+    cursorX = Math.max(0, Math.min(fbW - 1, x));
+    cursorY = Math.max(0, Math.min(fbH - 1, y));
+    const scale = rfb._display?._scale || 1;
+    rfb._sendMouse(Math.round(cursorX * scale), Math.round(cursorY * scale), mask);
+  }
+
+  function applyZoomTransform(): void {
+    if (!hostEl) return;
+    if (zoom <= 1.02) {
+      zoom = 1;
+      panX = 0;
+      panY = 0;
+      hostEl.style.transform = '';
+      zoomBadgeEl?.classList.add('hidden');
+      return;
+    }
+    const maxPanX = ((zoom - 1) * hostEl.clientWidth) / 2;
+    const maxPanY = ((zoom - 1) * hostEl.clientHeight) / 2;
+    panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
+    panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+    hostEl.style.transform = `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${zoom.toFixed(3)})`;
+    if (zoomBadgeEl) {
+      zoomBadgeEl.textContent = `${zoom.toFixed(1)}× ↺`;
+      zoomBadgeEl.classList.remove('hidden');
+    }
+  }
+
+  function mapDelta(dx: number, dy: number): [number, number] {
+    if (document.body.classList.contains('force-landscape')) {
+      return [dy, -dx];
+    }
+    return [dx, dy];
+  }
+
+  function attachTrackpadGestures(layer: HTMLElement): void {
+    let mode: 'none' | 'move' | 'drag' | 'two' = 'none';
+    let lastX = 0;
+    let lastY = 0;
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let totalMove = 0;
+    let lastTapTime = 0;
+
+    // Two-finger state
+    let twoStartTime = 0;
+    let twoStartDist = 0;
+    let twoStartZoom = 1;
+    let twoStartMidX = 0;
+    let twoStartMidY = 0;
+    let twoLastMidX = 0;
+    let twoLastMidY = 0;
+    let twoMoved = 0;
+    let scrollAccum = 0;
+    let twoMode: 'undecided' | 'scroll' | 'pinch' = 'undecided';
+
+    const touchDist = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+
+    function pulseWheel(up: boolean): void {
+      const mask = up ? 0x8 : 0x10;
+      sendPointer(cursorX, cursorY, mask);
+      window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 16);
+    }
+
+    layer.addEventListener(
+      'touchstart',
+      (e) => {
+        if (!rfb) return;
+        e.preventDefault();
+
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          const now = Date.now();
+          startX = t.clientX;
+          startY = t.clientY;
+          lastX = t.clientX;
+          lastY = t.clientY;
+          startTime = now;
+          totalMove = 0;
+
+          if (now - lastTapTime < 260) {
+            mode = 'drag';
+            sendPointer(cursorX, cursorY, 0x1);
+          } else {
+            mode = 'move';
+          }
+        } else if (e.touches.length === 2) {
+          if (mode === 'drag') {
+            sendPointer(cursorX, cursorY, 0x0);
+          }
+          mode = 'two';
+          const [a, b] = [e.touches[0], e.touches[1]];
+          twoStartTime = Date.now();
+          twoStartDist = touchDist(a, b);
+          twoStartZoom = zoom;
+          twoStartMidX = (a.clientX + b.clientX) / 2;
+          twoStartMidY = (a.clientY + b.clientY) / 2;
+          twoLastMidX = twoStartMidX;
+          twoLastMidY = twoStartMidY;
+          twoMoved = 0;
+          scrollAccum = 0;
+          twoMode = 'undecided';
+        }
+      },
+      { passive: false },
+    );
+
+    layer.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!rfb) return;
+        e.preventDefault();
+
+        if ((mode === 'move' || mode === 'drag') && e.touches.length === 1) {
+          const t = e.touches[0];
+          const rawDx = t.clientX - lastX;
+          const rawDy = t.clientY - lastY;
+          lastX = t.clientX;
+          lastY = t.clientY;
+          totalMove += Math.hypot(rawDx, rawDy);
+
+          const [dx, dy] = mapDelta(rawDx, rawDy);
+          const speed = Math.hypot(dx, dy);
+          const gain = (1.55 + Math.min(speed * 0.045, 1.4)) / Math.sqrt(zoom);
+          const mask = mode === 'drag' ? 0x1 : 0x0;
+          sendPointer(cursorX + dx * gain, cursorY + dy * gain, mask);
+        } else if (mode === 'two' && e.touches.length === 2) {
+          const [a, b] = [e.touches[0], e.touches[1]];
+          const dist = touchDist(a, b);
+          const midX = (a.clientX + b.clientX) / 2;
+          const midY = (a.clientY + b.clientY) / 2;
+          const rawDx = midX - twoLastMidX;
+          const rawDy = midY - twoLastMidY;
+          twoLastMidX = midX;
+          twoLastMidY = midY;
+          twoMoved += Math.hypot(rawDx, rawDy);
+
+          const [mdx, mdy] = mapDelta(rawDx, rawDy);
+
+          // Decide ONCE whether user is scrolling (parallel 2-finger drag) or pinching (spread/pinch)
+          if (twoMode === 'undecided') {
+            const pinchDelta = Math.abs(dist - twoStartDist);
+            const parallelDelta = Math.hypot(midX - twoStartMidX, midY - twoStartMidY);
+            if (Math.max(pinchDelta, parallelDelta) > 12) {
+              if (pinchDelta > parallelDelta * 1.15 && pinchDelta > 18) {
+                twoMode = 'pinch';
+              } else {
+                twoMode = 'scroll';
+              }
+            }
+          }
+
+          if (twoMode === 'pinch') {
+            if (twoStartDist > 10) {
+              zoom = Math.max(1, Math.min(3.2, twoStartZoom * (dist / twoStartDist)));
+            }
+            panX += mdx;
+            panY += mdy;
+            applyZoomTransform();
+          } else if (twoMode === 'scroll') {
+            // Natural touch scroll: drag down -> scroll up (0x8), drag up -> scroll down (0x10)
+            scrollAccum += mdy;
+            const step = 12;
+            while (scrollAccum >= step) {
+              scrollAccum -= step;
+              pulseWheel(true);
+            }
+            while (scrollAccum <= -step) {
+              scrollAccum += step;
+              pulseWheel(false);
+            }
+            // If zoomed in, also gently pan horizontally when swiping sideways with 2 fingers
+            if (zoom > 1.05 && Math.abs(mdx) > Math.abs(mdy) * 1.2) {
+              panX += mdx;
+              applyZoomTransform();
+            }
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    layer.addEventListener(
+      'touchend',
+      (e) => {
+        if (!rfb) return;
+        e.preventDefault();
+        const elapsed = Date.now() - startTime;
+
+        if (mode === 'drag' && e.touches.length === 0) {
+          sendPointer(cursorX, cursorY, 0x0);
+          mode = 'none';
+          return;
+        }
+
+        if (mode === 'move' && e.touches.length === 0) {
+          if (elapsed < 230 && totalMove < 10) {
+            sendPointer(cursorX, cursorY, 0x1);
+            window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 35);
+            lastTapTime = Date.now();
+          }
+          mode = 'none';
+          return;
+        }
+
+        if (mode === 'two' && e.touches.length === 0) {
+          const twoElapsed = Date.now() - twoStartTime;
+          if (twoMode === 'undecided' && twoElapsed < 250 && twoMoved < 14) {
+            sendPointer(cursorX, cursorY, 0x4);
+            window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 40);
+          }
+          mode = 'none';
+          twoMode = 'undecided';
+        }
+      },
+      { passive: false },
+    );
+
+    // Desktop mouse fallback when testing from a laptop browser
+    layer.addEventListener('mousedown', (e) => {
+      if (!rfb) return;
+      const rect = layer.getBoundingClientRect();
+      const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
+      const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
+      const btn = e.button === 2 ? 0x4 : 0x1;
+      sendPointer(rx * fbW, ry * fbH, btn);
+    });
+    layer.addEventListener('mouseup', () => {
+      if (rfb) sendPointer(cursorX, cursorY, 0x0);
+    });
+    layer.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  function renderWorkspaces(): void {
+    if (!wsStripEl) return;
+    wsStripEl.innerHTML = '';
+
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'ws-pill';
+    prevBtn.textContent = '‹';
+    prevBtn.setAttribute('aria-label', 'Layar kiri');
+    prevBtn.addEventListener('click', () => void dispatchHypr('ws_prev'));
+    wsStripEl.appendChild(prevBtn);
+
+    const ids = new Set<number>([activeWs, ...workspaces.map((w) => w.id)]);
+    const sorted = Array.from(ids).sort((a, b) => a - b);
+
+    for (const id of sorted) {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `ws-pill${id === activeWs ? ' active' : ''}`;
+      pill.textContent = String(id);
+      pill.addEventListener('click', () => void dispatchHypr('ws_goto', String(id)));
+      wsStripEl.appendChild(pill);
+    }
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'ws-pill';
+    addBtn.textContent = '+';
+    addBtn.setAttribute('aria-label', 'Layar baru');
+    addBtn.addEventListener('click', () => void dispatchHypr('ws_empty'));
+    wsStripEl.appendChild(addBtn);
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'ws-pill';
+    nextBtn.textContent = '›';
+    nextBtn.setAttribute('aria-label', 'Layar kanan');
+    nextBtn.addEventListener('click', () => void dispatchHypr('ws_next'));
+    wsStripEl.appendChild(nextBtn);
+  }
+
+  async function dispatchHypr(action: string, arg?: string): Promise<void> {
+    try {
+      const res = await api<HyprActionResponse>('/api/hypr/action', {
+        method: 'POST',
+        body: JSON.stringify({ action, arg }),
+      });
+      activeWs = res.active_id;
+      workspaces = res.workspaces;
+      opts.onWorkspaceChange(activeWs);
+      renderWorkspaces();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function refreshWorkspaces(): Promise<void> {
+    try {
+      const st = await api<HyprStateResponse>('/api/hypr/state');
+      activeWs = st.active_id;
+      workspaces = st.workspaces;
+      opts.onWorkspaceChange(activeWs);
+      renderWorkspaces();
+    } catch {
+      // ignore momentarily
+    }
+  }
+
+  function disconnect(): void {
+    virtualMic.stop();
+    if (rfb) {
+      try {
+        rfb.disconnect();
+      } catch {
+        // ignore
+      }
+      rfb = null;
+    }
+    overlayEl?.classList.remove('hidden');
+  }
+
+  async function connect(): Promise<void> {
+    if (!hostEl || connecting || rfb) return;
+    connecting = true;
+    overlayEl?.classList.remove('hidden');
+    if (overlayTextEl) overlayTextEl.textContent = 'Menghubungkan layar...';
+
+    try {
+      await api('/api/vnc/start', { method: 'POST' });
+    } catch (e) {
+      connecting = false;
+      if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+      return;
+    }
+
+    hostEl.innerHTML = '';
+    try {
+      const client = new RFB(hostEl, wsUrl('/ws/vnc'), {
+        wsProtocols: ['binary'],
+      }) as InternalRfb;
+      client.scaleViewport = true;
+      client.resizeSession = false;
+      client.showDotCursor = true;
+      client.qualityLevel = 6;
+      client.compressionLevel = 2;
+
+      client.addEventListener('connect', () => {
+        connecting = false;
+        overlayEl?.classList.add('hidden');
+        if (client._fbWidth && client._fbHeight) {
+          fbW = client._fbWidth;
+          fbH = client._fbHeight;
+          cursorX = fbW / 2;
+          cursorY = fbH / 2;
+        }
+      });
+
+      client.addEventListener('disconnect', () => {
+        connecting = false;
+        rfb = null;
+        overlayEl?.classList.remove('hidden');
+        if (overlayTextEl) overlayTextEl.textContent = 'Layar terputus';
+      });
+
+      rfb = client;
+    } catch (e) {
+      connecting = false;
+      if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+    }
+  }
+
+  function sendVncKey(keysym: number, code: string, fallbackKey: string): void {
+    if (rfb) {
+      rfb.sendKey(keysym, code, true);
+      window.setTimeout(() => rfb?.sendKey(keysym, code, false), 35);
+    } else {
+      void dispatchHypr('send_key', fallbackKey);
+    }
+  }
+
+  function scrollScreen(up: boolean, steps = 4): void {
+    if (!rfb) {
+      void dispatchHypr('send_key', up ? 'Prior' : 'Next');
+      return;
+    }
+    const mask = up ? 0x8 : 0x10;
+    for (let i = 0; i < steps; i += 1) {
+      window.setTimeout(() => {
+        sendPointer(cursorX, cursorY, mask);
+        window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 16);
+      }, i * 32);
+    }
+  }
+
+  async function sendTextToScreen(sendBtn?: HTMLButtonElement): Promise<void> {
+    if (!typeInputEl) return;
+    const text = typeInputEl.value.trim();
+
+    if (!text) {
+      sendVncKey(0xff0d, 'Enter', 'Return');
+      showToast('Enter ↵');
+      return;
+    }
+
+    typeInputEl.value = '';
+    if (sendBtn) sendBtn.textContent = '↵';
+    typeInputEl.blur();
+    try {
+      await dispatchHypr('type_text', text);
+      window.setTimeout(() => {
+        sendVncKey(0xff0d, 'Enter', 'Return');
+      }, 160);
+      showToast('Terkirim ↵');
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  function mount(container: HTMLElement): void {
+    container.innerHTML = '';
+
+    const stage = document.createElement('div');
+    stage.className = 'vnc-stage';
+
+    hostEl = document.createElement('div');
+    hostEl.className = 'vnc-canvas-host';
+    stage.appendChild(hostEl);
+
+    // Pro Trackpad + Pinch-Zoom touch layer over live VNC stream
+    touchLayerEl = document.createElement('div');
+    touchLayerEl.className = 'touch-layer';
+    attachTrackpadGestures(touchLayerEl);
+    stage.appendChild(touchLayerEl);
+
+    zoomBadgeEl = document.createElement('button');
+    zoomBadgeEl.type = 'button';
+    zoomBadgeEl.className = 'zoom-pill hidden';
+    zoomBadgeEl.textContent = '1.0× ↺';
+    zoomBadgeEl.addEventListener('click', () => {
+      zoom = 1;
+      panX = 0;
+      panY = 0;
+      applyZoomTransform();
+    });
+    stage.appendChild(zoomBadgeEl);
+
+    overlayEl = document.createElement('div');
+    overlayEl.className = 'vnc-overlay';
+
+    overlayTextEl = document.createElement('div');
+    overlayTextEl.style.color = 'var(--text-muted)';
+    overlayTextEl.style.fontSize = '13px';
+    overlayTextEl.textContent = 'Layar laptop';
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn primary';
+    retryBtn.textContent = 'Hubungkan Layar';
+    retryBtn.addEventListener('click', () => void connect());
+
+    overlayEl.append(overlayTextEl, retryBtn);
+    stage.appendChild(overlayEl);
+    container.appendChild(stage);
+
+    // Collapsible Hyprland shortcut drawer (hidden by default)
+    const scBar = document.createElement('div');
+    scBar.className = 'quick-keys hidden';
+    const scItems: Array<{
+      label: string;
+      action?: string;
+      keysym?: number;
+      code?: string;
+      fallback?: string;
+      repeat?: boolean;
+      danger?: boolean;
+    }> = [
+      { label: '⌫', keysym: 0xff08, code: 'Backspace', fallback: 'BackSpace', repeat: true },
+      { label: 'Alt+⌫', action: 'send_key', fallback: 'alt_backspace', repeat: true },
+      { label: 'Clr', action: 'send_key', fallback: 'clear_prompt', danger: true },
+      { label: '^Z', action: 'send_key', fallback: 'ctrl_z' },
+      { label: '^⇧Z', action: 'send_key', fallback: 'ctrl_shift_z' },
+      { label: 'Sup+T', action: 'open_terminal' },
+      { label: 'Sup+A', action: 'app_launcher' },
+      { label: 'Ctrl+Alt', action: 'agy_voice' },
+      { label: 'ESC', keysym: 0xff1b, code: 'Escape', fallback: 'Escape' },
+      { label: '^C', action: 'send_key', fallback: 'ctrl_c', danger: true },
+      { label: 'Sup+F', action: 'fullscreen' },
+      { label: 'Alt+Tab', action: 'cycle_window' },
+      { label: 'Sup+Q', action: 'close_window', danger: true },
+    ];
+    for (const item of scItems) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `qkey${item.danger ? ' danger' : ''}`;
+      b.textContent = item.label;
+
+      const fire = (silent = false) => {
+        if (item.keysym && item.code) {
+          sendVncKey(item.keysym, item.code, item.fallback || item.code);
+          if (!silent) showToast(item.label);
+        } else if (item.action === 'send_key') {
+          void dispatchHypr('send_key', item.fallback).then(() => {
+            if (!silent) showToast(item.label);
+          });
+        } else if (item.action) {
+          void dispatchHypr(item.action).then(() => {
+            if (!silent) showToast(item.label);
+          });
+        }
+      };
+
+      if (item.repeat) {
+        let delayTimer: number | undefined;
+        let repTimer: number | undefined;
+        let activeHold = false;
+        const stopHold = () => {
+          window.clearTimeout(delayTimer);
+          window.clearInterval(repTimer);
+          activeHold = false;
+        };
+        const startHold = (e: Event) => {
+          e.preventDefault();
+          if (activeHold) return;
+          activeHold = true;
+          fire(true);
+          delayTimer = window.setTimeout(() => {
+            repTimer = window.setInterval(() => fire(true), 85);
+          }, 300);
+        };
+        b.addEventListener('touchstart', startHold, { passive: false });
+        b.addEventListener('touchend', stopHold);
+        b.addEventListener('touchcancel', stopHold);
+        b.addEventListener('mousedown', startHold);
+        b.addEventListener('mouseup', stopHold);
+        b.addEventListener('mouseleave', stopHold);
+      } else {
+        b.addEventListener('click', () => fire(false));
+      }
+
+      scBar.appendChild(b);
+    }
+    const closeSc = document.createElement('button');
+    closeSc.type = 'button';
+    closeSc.className = 'qkey';
+    closeSc.textContent = '×';
+    closeSc.addEventListener('click', () => scBar.classList.add('hidden'));
+    scBar.appendChild(closeSc);
+    container.appendChild(scBar);
+
+    // Compact Workspace + 1-thumb Scroll row: [▲] [▼]  [‹ 2 3 + ›]  [⌘]
+    const wsRow = document.createElement('div');
+    wsRow.className = 'screen-ws-row';
+
+    const scrollUpBtn = document.createElement('button');
+    scrollUpBtn.type = 'button';
+    scrollUpBtn.className = 'btn sm';
+    scrollUpBtn.textContent = '▲';
+    scrollUpBtn.title = 'Scroll atas';
+    scrollUpBtn.addEventListener('click', () => scrollScreen(true));
+
+    const scrollDownBtn = document.createElement('button');
+    scrollDownBtn.type = 'button';
+    scrollDownBtn.className = 'btn sm';
+    scrollDownBtn.textContent = '▼';
+    scrollDownBtn.title = 'Scroll bawah';
+    scrollDownBtn.addEventListener('click', () => scrollScreen(false));
+
+    wsStripEl = document.createElement('div');
+    wsStripEl.className = 'ws-strip';
+
+    const scToggleBtn = document.createElement('button');
+    scToggleBtn.type = 'button';
+    scToggleBtn.className = 'btn sm';
+    scToggleBtn.textContent = '⌘';
+    scToggleBtn.title = 'Shortcut Hyprland';
+    scToggleBtn.addEventListener('click', () => scBar.classList.toggle('hidden'));
+
+    wsRow.append(scrollUpBtn, scrollDownBtn, wsStripEl, scToggleBtn);
+    container.appendChild(wsRow);
+
+    // Main Prompt + PipeWire agy Virtual Mic bar: [🎙 agy] [Ketik ke layar...] [↵ / Send]
+    const dock = document.createElement('div');
+    dock.className = 'prompt-bar';
+
+    micBtnEl = document.createElement('button');
+    micBtnEl.type = 'button';
+    micBtnEl.className = 'btn mic-btn';
+    micBtnEl.innerHTML = MIC_SVG;
+    micBtnEl.title = 'Mic iPhone langsung ke agy (Ctrl+Alt / F5)';
+    micBtnEl.setAttribute('aria-label', 'agy Virtual Mic');
+    micBtnEl.addEventListener('click', () => {
+      void virtualMic.toggle((active) => {
+        micBtnEl?.classList.toggle('recording', active);
+        if (micBtnEl) micBtnEl.innerHTML = active ? STOP_SVG : MIC_SVG;
+      });
+    });
+
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'btn primary';
+    sendBtn.textContent = '↵';
+    sendBtn.title = 'Tekan Enter / Kirim teks';
+
+    typeInputEl = document.createElement('input');
+    typeInputEl.type = 'text';
+    typeInputEl.className = 'prompt-input';
+    typeInputEl.placeholder = 'Ketik ke layar / tekan mic...';
+    typeInputEl.addEventListener('input', () => {
+      sendBtn.textContent = typeInputEl?.value.trim() ? 'Send' : '↵';
+    });
+    typeInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void sendTextToScreen(sendBtn);
+      }
+    });
+
+    sendBtn.addEventListener('click', () => void sendTextToScreen(sendBtn));
+
+    dock.append(micBtnEl, typeInputEl, sendBtn);
+    container.appendChild(dock);
+
+    renderWorkspaces();
+  }
+
+  return {
+    mount,
+    onActivate() {
+      void refreshWorkspaces();
+      void connect();
+    },
+    onDeactivate() {
+      disconnect();
+    },
+    refreshWorkspaces,
+    updateWorkspaces(activeId, list) {
+      activeWs = activeId;
+      workspaces = list;
+      opts.onWorkspaceChange(activeWs);
+      renderWorkspaces();
+    },
+  };
+}

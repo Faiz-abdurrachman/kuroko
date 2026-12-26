@@ -442,6 +442,127 @@ body.kbd-open .mic-btn {
   border-top: 1px solid var(--border);
 }
 
+.prompt-bar.hidden {
+  display: none;
+}
+
+/* Collapsible Full Laptop Keyboard (hidden by default) */
+.laptop-kbd {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px calc(5px + var(--safe-right)) calc(6px + var(--safe-bottom)) calc(5px + var(--safe-left));
+  background: #0d0f13;
+  border-top: 1px solid var(--border-strong);
+  width: 100%;
+  overflow: hidden;
+  touch-action: manipulation;
+}
+
+.laptop-kbd.hidden {
+  display: none;
+}
+
+.lk-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.lk-fn-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.lk-fn-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.lk-row {
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+  width: 100%;
+  min-width: 0;
+}
+
+.lk-key {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 31px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.lk-key.fn {
+  flex: 0 0 auto;
+  height: 26px;
+  min-width: 34px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: var(--surface);
+}
+
+.lk-key.fn.pinned {
+  color: var(--text);
+  min-width: 36px;
+}
+
+.lk-key.fn.close {
+  min-width: 32px;
+  font-size: 14px;
+  color: #fca5a5;
+}
+
+.lk-key.mod {
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.lk-key.accent {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+}
+
+.lk-key.pressed,
+.lk-key:active {
+  background: var(--surface-3);
+  border-color: var(--text-muted);
+}
+
+.lk-key.active {
+  background: var(--text);
+  color: var(--ink-on-light);
+  border-color: transparent;
+}
+
 .mic-btn {
   flex-shrink: 0;
   padding: 0;
@@ -628,10 +749,15 @@ body.kbd-open .mic-btn {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px calc(8px + var(--safe-right)) 4px calc(8px + var(--safe-left));
+  gap: 4px;
+  padding: 4px calc(6px + var(--safe-right)) 4px calc(6px + var(--safe-left));
   background: var(--bg);
   border-top: 1px solid var(--border);
+}
+
+.screen-ws-row .btn.sm {
+  min-width: 32px;
+  padding: 0 7px;
 }
 
 body.kbd-open .screen-ws-row {
@@ -657,10 +783,18 @@ body.force-landscape .screen-ws-row {
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 5px;
+  justify-content: flex-start;
+  gap: 4px;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.ws-strip > :first-child {
+  margin-left: auto;
+}
+
+.ws-strip > :last-child {
+  margin-right: auto;
 }
 
 .ws-strip::-webkit-scrollbar {
@@ -669,9 +803,9 @@ body.force-landscape .screen-ws-row {
 
 .ws-pill {
   flex-shrink: 0;
-  min-width: 36px;
-  min-height: 38px;
-  padding: 0 10px;
+  min-width: 31px;
+  min-height: 36px;
+  padding: 0 8px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -764,6 +898,17 @@ body.force-landscape .screen-ws-row {
     min-height: 34px;
     min-width: 34px;
   }
+  .laptop-kbd {
+    gap: 3px;
+    padding: 4px calc(8px + var(--safe-right)) calc(4px + var(--safe-bottom)) calc(8px + var(--safe-left));
+  }
+  .lk-key {
+    height: 25px;
+    font-size: 11px;
+  }
+  .lk-key.fn {
+    height: 22px;
+  }
 }
 
 body.force-landscape .topbar {
@@ -776,6 +921,17 @@ body.force-landscape .tab-btn {
 body.force-landscape .prompt-bar,
 body.force-landscape .screen-dock {
   padding: 4px calc(10px + var(--safe-bottom)) 4px calc(10px + var(--safe-top));
+}
+body.force-landscape .laptop-kbd {
+  gap: 3px;
+  padding: 4px calc(10px + var(--safe-bottom)) 4px calc(10px + var(--safe-top));
+}
+body.force-landscape .lk-key {
+  height: 25px;
+  font-size: 11px;
+}
+body.force-landscape .lk-key.fn {
+  height: 22px;
 }
 body.force-landscape .quick-keys {
   padding: 3px calc(10px + var(--safe-bottom)) 3px calc(10px + var(--safe-top));

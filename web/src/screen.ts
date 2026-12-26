@@ -1,7 +1,11 @@
 import RFB from '@novnc/novnc';
 import { api, showToast, wsUrl } from './api';
+import { createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createVirtualMicStreamer } from './mic_stream';
 import { MIC_SVG, STOP_SVG } from './voice';
+
+const KBD_SVG =
+  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>';
 
 interface WorkspaceItem {
   id: number;
@@ -50,6 +54,8 @@ export function createScreenPanel(opts: {
   let zoomBadgeEl: HTMLButtonElement | null = null;
   let micBtnEl: HTMLButtonElement | null = null;
   let typeInputEl: HTMLInputElement | null = null;
+  let laptopKbd: LaptopKeyboardController | null = null;
+  let closeLaptopKbdFn: (() => void) | null = null;
 
   let activeWs = 1;
   let workspaces: WorkspaceItem[] = [];
@@ -375,6 +381,7 @@ export function createScreenPanel(opts: {
 
   function disconnect(): void {
     virtualMic.stop();
+    closeLaptopKbdFn?.();
     if (rfb) {
       try {
         rfb.disconnect();
@@ -602,6 +609,10 @@ export function createScreenPanel(opts: {
       { label: '⌫', keysym: 0xff08, code: 'Backspace', fallback: 'BackSpace', repeat: true },
       { label: 'Alt+⌫', action: 'send_key', fallback: 'alt_backspace', repeat: true },
       { label: 'Clr', action: 'send_key', fallback: 'clear_prompt', danger: true },
+      { label: '←', keysym: 0xff51, code: 'ArrowLeft', fallback: 'Left', repeat: true },
+      { label: '↑', keysym: 0xff52, code: 'ArrowUp', fallback: 'Up', repeat: true },
+      { label: '↓', keysym: 0xff54, code: 'ArrowDown', fallback: 'Down', repeat: true },
+      { label: '→', keysym: 0xff53, code: 'ArrowRight', fallback: 'Right', repeat: true },
       { label: '^Z', action: 'send_key', fallback: 'ctrl_z' },
       { label: '^⇧Z', action: 'send_key', fallback: 'ctrl_shift_z' },
       { label: 'Sup+Q', action: 'close_window', danger: true },
@@ -646,27 +657,82 @@ export function createScreenPanel(opts: {
       if (item.repeat) {
         let delayTimer: number | undefined;
         let repTimer: number | undefined;
-        let activeHold = false;
-        const stopHold = () => {
+        let touchActive = false;
+        let moved = false;
+        let repeated = false;
+        let startX = 0;
+        let startY = 0;
+        let lastTouchTs = 0;
+
+        const clearTimers = () => {
           window.clearTimeout(delayTimer);
           window.clearInterval(repTimer);
-          activeHold = false;
         };
-        const startHold = (e: Event) => {
+
+        // Swipe-safe hold-repeat on touch so horizontal scrolling of shortcut bar stays smooth
+        b.addEventListener(
+          'touchstart',
+          (e) => {
+            const t = e.touches[0];
+            if (!t) return;
+            touchActive = true;
+            moved = false;
+            repeated = false;
+            startX = t.clientX;
+            startY = t.clientY;
+            clearTimers();
+            delayTimer = window.setTimeout(() => {
+              if (!touchActive || moved) return;
+              repeated = true;
+              fire(true);
+              repTimer = window.setInterval(() => fire(true), 85);
+            }, 300);
+          },
+          { passive: true },
+        );
+        b.addEventListener(
+          'touchmove',
+          (e) => {
+            if (!touchActive) return;
+            const t = e.touches[0];
+            if (!t) return;
+            if (Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
+              moved = true;
+              clearTimers();
+            }
+          },
+          { passive: true },
+        );
+        b.addEventListener('touchend', () => {
+          clearTimers();
+          if (touchActive && !moved && !repeated) {
+            fire(true);
+            lastTouchTs = Date.now();
+          }
+          touchActive = false;
+        });
+        b.addEventListener('touchcancel', () => {
+          clearTimers();
+          touchActive = false;
+        });
+
+        let mouseHeld = false;
+        const stopMouse = () => {
+          clearTimers();
+          mouseHeld = false;
+        };
+        b.addEventListener('mousedown', (e) => {
+          if (Date.now() - lastTouchTs < 500) return;
           e.preventDefault();
-          if (activeHold) return;
-          activeHold = true;
+          if (mouseHeld) return;
+          mouseHeld = true;
           fire(true);
           delayTimer = window.setTimeout(() => {
             repTimer = window.setInterval(() => fire(true), 85);
           }, 300);
-        };
-        b.addEventListener('touchstart', startHold, { passive: false });
-        b.addEventListener('touchend', stopHold);
-        b.addEventListener('touchcancel', stopHold);
-        b.addEventListener('mousedown', startHold);
-        b.addEventListener('mouseup', stopHold);
-        b.addEventListener('mouseleave', stopHold);
+        });
+        b.addEventListener('mouseup', stopMouse);
+        b.addEventListener('mouseleave', stopMouse);
       } else {
         b.addEventListener('click', () => fire(false));
       }
@@ -681,7 +747,7 @@ export function createScreenPanel(opts: {
     scBar.appendChild(closeSc);
     container.append(scBar, moveBar);
 
-    // Compact Workspace + 1-thumb Scroll row: [▲] [▼]  [‹ 2 3 + ›]  [⌘]
+    // Compact Workspace + 1-thumb Scroll row: [▲] [▼]  [‹ 2 3 + ›]  [⌨] [⌘]
     const wsRow = document.createElement('div');
     wsRow.className = 'screen-ws-row';
 
@@ -702,21 +768,20 @@ export function createScreenPanel(opts: {
     wsStripEl = document.createElement('div');
     wsStripEl.className = 'ws-strip';
 
+    const kbdToggleBtn = document.createElement('button');
+    kbdToggleBtn.type = 'button';
+    kbdToggleBtn.className = 'btn sm';
+    kbdToggleBtn.innerHTML = KBD_SVG;
+    kbdToggleBtn.title = 'Keyboard full laptop';
+    kbdToggleBtn.setAttribute('aria-label', 'Keyboard full laptop');
+
     const scToggleBtn = document.createElement('button');
     scToggleBtn.type = 'button';
     scToggleBtn.className = 'btn sm';
     scToggleBtn.textContent = '⌘';
     scToggleBtn.title = 'Shortcut Hyprland';
-    scToggleBtn.addEventListener('click', () => {
-      if (!moveBar.classList.contains('hidden')) {
-        moveBar.classList.add('hidden');
-        scBar.classList.add('hidden');
-      } else {
-        scBar.classList.toggle('hidden');
-      }
-    });
 
-    wsRow.append(scrollUpBtn, scrollDownBtn, wsStripEl, scToggleBtn);
+    wsRow.append(scrollUpBtn, scrollDownBtn, wsStripEl, kbdToggleBtn, scToggleBtn);
     container.appendChild(wsRow);
 
     // Main Prompt + PipeWire agy Virtual Mic bar: [🎙 agy] [Ketik ke layar...] [↵ / Send]
@@ -760,6 +825,49 @@ export function createScreenPanel(opts: {
 
     dock.append(micBtnEl, typeInputEl, sendBtn);
     container.appendChild(dock);
+
+    const closeLaptopKbd = () => {
+      laptopKbd?.hide();
+      dock.classList.remove('hidden');
+      kbdToggleBtn.classList.remove('active-lock');
+    };
+    closeLaptopKbdFn = closeLaptopKbd;
+
+    laptopKbd = createLaptopKeyboard({
+      sendRawKey: (keysym, code, down) => {
+        if (rfb) {
+          rfb.sendKey(keysym, code, down);
+        }
+      },
+      onClose: closeLaptopKbd,
+    });
+    container.appendChild(laptopKbd.element);
+
+    kbdToggleBtn.addEventListener('click', () => {
+      if (!laptopKbd) return;
+      if (laptopKbd.isVisible()) {
+        closeLaptopKbd();
+      } else {
+        typeInputEl?.blur();
+        scBar.classList.add('hidden');
+        moveBar.classList.add('hidden');
+        dock.classList.add('hidden');
+        laptopKbd.show();
+        kbdToggleBtn.classList.add('active-lock');
+      }
+    });
+
+    scToggleBtn.addEventListener('click', () => {
+      if (laptopKbd?.isVisible()) {
+        closeLaptopKbd();
+      }
+      if (!moveBar.classList.contains('hidden')) {
+        moveBar.classList.add('hidden');
+        scBar.classList.add('hidden');
+      } else {
+        scBar.classList.toggle('hidden');
+      }
+    });
 
     renderWorkspaces();
   }

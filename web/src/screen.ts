@@ -546,6 +546,9 @@ export function createScreenPanel(opts: {
       { label: 'Clr', action: 'send_key', fallback: 'clear_prompt', danger: true },
       { label: '^Z', action: 'send_key', fallback: 'ctrl_z' },
       { label: '^⇧Z', action: 'send_key', fallback: 'ctrl_shift_z' },
+      { label: 'Sup+Q', action: 'close_window', danger: true },
+      { label: '^W', action: 'send_key', fallback: 'ctrl_w', danger: true },
+      { label: '^T', action: 'send_key', fallback: 'ctrl_t' },
       { label: 'Sup+T', action: 'open_terminal' },
       { label: 'Sup+A', action: 'app_launcher' },
       { label: 'Ctrl+Alt', action: 'agy_voice' },
@@ -553,7 +556,6 @@ export function createScreenPanel(opts: {
       { label: '^C', action: 'send_key', fallback: 'ctrl_c', danger: true },
       { label: 'Sup+F', action: 'fullscreen' },
       { label: 'Alt+Tab', action: 'cycle_window' },
-      { label: 'Sup+Q', action: 'close_window', danger: true },
     ];
     for (const item of scItems) {
       const b = document.createElement('button');

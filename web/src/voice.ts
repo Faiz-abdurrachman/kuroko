@@ -156,7 +156,15 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
   if (/fokus\s+atas|focus\s+up/.test(t)) return { type: 'hypr', action: 'focus_up' };
   if (/fokus\s+bawah|focus\s+down/.test(t)) return { type: 'hypr', action: 'focus_down' };
   if (/(ganti|switch)\s+(jendela|window)|alt\s*tab/.test(t)) return { type: 'hypr', action: 'cycle_window' };
-  if (/(tutup|close|kill)\s+(jendela|window|aplikasi|tab)/.test(t)) return { type: 'hypr', action: 'close_window' };
+  if (/(tambah|buka|buat|new)\s+tab(\s+baru)?/.test(t) || t === 'tab baru') {
+    return { type: 'hypr', action: 'send_key', arg: 'ctrl_t' };
+  }
+  if (/(tutup|hapus|close)\s+tab/.test(t)) {
+    return { type: 'hypr', action: 'send_key', arg: 'ctrl_w' };
+  }
+  if (/(tutup|hapus|close|kill)\s+(jendela|window|aplikasi)/.test(t)) {
+    return { type: 'hypr', action: 'close_window' };
+  }
   if (/^(fullscreen|layar penuh|full screen)$/.test(t)) return { type: 'hypr', action: 'fullscreen' };
   if (/floating|mengambang/.test(t) && t.split(/\s+/).length <= 3) return { type: 'hypr', action: 'toggle_floating' };
   if (/buka\s+(browser|chrome|chromium|firefox)/.test(t)) return { type: 'hypr', action: 'open_browser' };

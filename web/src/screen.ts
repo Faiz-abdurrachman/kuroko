@@ -1,11 +1,14 @@
 import RFB from '@novnc/novnc';
 import { api, showToast, wsUrl } from './api';
+import { CameraHudController, createCameraHud } from './cam_hud';
 import { createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createVirtualMicStreamer } from './mic_stream';
 import { MIC_SVG, STOP_SVG } from './voice';
 
 const KBD_SVG =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>';
+
+const ZOOM_STEPS = [1.0, 1.5, 2.0, 2.6, 3.2];
 
 interface WorkspaceItem {
   id: number;
@@ -51,7 +54,7 @@ export function createScreenPanel(opts: {
   let overlayEl: HTMLElement | null = null;
   let overlayTextEl: HTMLElement | null = null;
   let wsStripEl: HTMLElement | null = null;
-  let zoomBadgeEl: HTMLButtonElement | null = null;
+  let camHud: CameraHudController | null = null;
   let micBtnEl: HTMLButtonElement | null = null;
   let typeInputEl: HTMLInputElement | null = null;
   let laptopKbd: LaptopKeyboardController | null = null;
@@ -61,7 +64,7 @@ export function createScreenPanel(opts: {
   let workspaces: WorkspaceItem[] = [];
   let connecting = false;
 
-  // Virtual Trackpad & Pinch-Zoom state
+  // Virtual Trackpad & Camera Zoom/Pan state
   let fbW = 1366;
   let fbH = 768;
   let cursorX = 683;
@@ -69,6 +72,7 @@ export function createScreenPanel(opts: {
   let zoom = 1;
   let panX = 0;
   let panY = 0;
+  let panMode = false;
 
   const virtualMic = createVirtualMicStreamer();
 
@@ -84,6 +88,28 @@ export function createScreenPanel(opts: {
     rfb._sendMouse(Math.round(cursorX * scale), Math.round(cursorY * scale), mask);
   }
 
+  function computePanBounds(targetZoom: number): { maxPanX: number; maxPanY: number } {
+    if (!hostEl || targetZoom <= 1.02) return { maxPanX: 0, maxPanY: 0 };
+    const stageW = hostEl.clientWidth;
+    const stageH = hostEl.clientHeight;
+    const aspect = fbW > 0 && fbH > 0 ? fbW / fbH : 16 / 9;
+    const fittedW = Math.min(stageW, stageH * aspect);
+    const fittedH = fittedW / aspect;
+    return {
+      maxPanX: Math.max(0, (fittedW * targetZoom - stageW) / 2),
+      maxPanY: Math.max(0, (fittedH * targetZoom - stageH) / 2),
+    };
+  }
+
+  function setPanMode(enabled: boolean, notify = false): void {
+    panMode = enabled;
+    touchLayerEl?.classList.toggle('pan-mode', panMode);
+    camHud?.sync(zoom, panMode);
+    if (notify) {
+      showToast(panMode ? 'Mode geser layar (1 jari)' : 'Mode trackpad mouse');
+    }
+  }
+
   function applyZoomTransform(): void {
     if (!hostEl) return;
     if (zoom <= 1.02) {
@@ -91,18 +117,51 @@ export function createScreenPanel(opts: {
       panX = 0;
       panY = 0;
       hostEl.style.transform = '';
-      zoomBadgeEl?.classList.add('hidden');
+      camHud?.sync(zoom, panMode);
       return;
     }
-    const maxPanX = ((zoom - 1) * hostEl.clientWidth) / 2;
-    const maxPanY = ((zoom - 1) * hostEl.clientHeight) / 2;
+    const { maxPanX, maxPanY } = computePanBounds(zoom);
     panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
     panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
     hostEl.style.transform = `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${zoom.toFixed(3)})`;
-    if (zoomBadgeEl) {
-      zoomBadgeEl.textContent = `${zoom.toFixed(1)}× ↺`;
-      zoomBadgeEl.classList.remove('hidden');
+    camHud?.sync(zoom, panMode);
+  }
+
+  function stepZoom(dir: 1 | -1): void {
+    if (dir > 0) {
+      const next = ZOOM_STEPS.find((z) => z > zoom + 0.08);
+      zoom = next ?? ZOOM_STEPS[ZOOM_STEPS.length - 1];
+    } else {
+      const prev = [...ZOOM_STEPS].reverse().find((z) => z < zoom - 0.08);
+      zoom = prev ?? 1;
     }
+    applyZoomTransform();
+  }
+
+  function resetZoom(): void {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+    applyZoomTransform();
+  }
+
+  function snapSide(side: 'left' | 'right'): void {
+    if (zoom < 1.8) zoom = 2.0;
+    const { maxPanX } = computePanBounds(zoom);
+    panX = side === 'left' ? maxPanX : -maxPanX;
+    panY = 0;
+    applyZoomTransform();
+    showToast(side === 'left' ? 'Fokus layar kiri' : 'Fokus layar kanan');
+  }
+
+  function analogPan(vx: number, vy: number): void {
+    if (zoom <= 1.02) {
+      zoom = 1.8;
+    }
+    const speed = 8.5 * Math.sqrt(zoom);
+    panX -= vx * speed;
+    panY -= vy * speed;
+    applyZoomTransform();
   }
 
   function mapDelta(dx: number, dy: number): [number, number] {
@@ -113,7 +172,7 @@ export function createScreenPanel(opts: {
   }
 
   function attachTrackpadGestures(layer: HTMLElement): void {
-    let mode: 'none' | 'move' | 'drag' | 'two' = 'none';
+    let mode: 'none' | 'move' | 'drag' | 'pan' | 'two' = 'none';
     let lastX = 0;
     let lastY = 0;
     let startX = 0;
@@ -158,7 +217,9 @@ export function createScreenPanel(opts: {
           startTime = now;
           totalMove = 0;
 
-          if (now - lastTapTime < 260) {
+          if (panMode) {
+            mode = 'pan';
+          } else if (now - lastTapTime < 260) {
             mode = 'drag';
             sendPointer(cursorX, cursorY, 0x1);
           } else {
@@ -191,7 +252,22 @@ export function createScreenPanel(opts: {
         if (!rfb) return;
         e.preventDefault();
 
-        if ((mode === 'move' || mode === 'drag') && e.touches.length === 1) {
+        if (mode === 'pan' && e.touches.length === 1) {
+          const t = e.touches[0];
+          const rawDx = t.clientX - lastX;
+          const rawDy = t.clientY - lastY;
+          lastX = t.clientX;
+          lastY = t.clientY;
+          totalMove += Math.hypot(rawDx, rawDy);
+
+          if (zoom <= 1.02 && totalMove > 6) {
+            zoom = 1.8;
+          }
+          const [dx, dy] = mapDelta(rawDx, rawDy);
+          panX += dx;
+          panY += dy;
+          applyZoomTransform();
+        } else if ((mode === 'move' || mode === 'drag') && e.touches.length === 1) {
           const t = e.touches[0];
           const rawDx = t.clientX - lastX;
           const rawDy = t.clientY - lastY;
@@ -273,7 +349,7 @@ export function createScreenPanel(opts: {
           return;
         }
 
-        if (mode === 'move' && e.touches.length === 0) {
+        if ((mode === 'move' || mode === 'pan') && e.touches.length === 0) {
           if (elapsed < 230 && totalMove < 10) {
             sendPointer(cursorX, cursorY, 0x1);
             window.setTimeout(() => sendPointer(cursorX, cursorY, 0x0), 35);
@@ -382,6 +458,7 @@ export function createScreenPanel(opts: {
   function disconnect(): void {
     virtualMic.stop();
     closeLaptopKbdFn?.();
+    camHud?.close();
     if (rfb) {
       try {
         rfb.disconnect();
@@ -506,17 +583,18 @@ export function createScreenPanel(opts: {
     attachTrackpadGestures(touchLayerEl);
     stage.appendChild(touchLayerEl);
 
-    zoomBadgeEl = document.createElement('button');
-    zoomBadgeEl.type = 'button';
-    zoomBadgeEl.className = 'zoom-pill hidden';
-    zoomBadgeEl.textContent = '1.0× ↺';
-    zoomBadgeEl.addEventListener('click', () => {
-      zoom = 1;
-      panX = 0;
-      panY = 0;
-      applyZoomTransform();
+    camHud = createCameraHud({
+      mapDelta,
+      onZoomStep: (delta) => stepZoom(delta),
+      onZoomReset: () => resetZoom(),
+      onSnapSide: (side) => snapSide(side),
+      onTogglePanMode: () => setPanMode(!panMode, true),
+      onAnalogPan: (vx, vy) => analogPan(vx, vy),
+      onCloseHud: () => {
+        if (panMode) setPanMode(false);
+      },
     });
-    stage.appendChild(zoomBadgeEl);
+    stage.append(camHud.topEl, camHud.stickEl);
 
     overlayEl = document.createElement('div');
     overlayEl.className = 'vnc-overlay';
@@ -849,6 +927,7 @@ export function createScreenPanel(opts: {
         closeLaptopKbd();
       } else {
         typeInputEl?.blur();
+        camHud?.close();
         scBar.classList.add('hidden');
         moveBar.classList.add('hidden');
         dock.classList.add('hidden');

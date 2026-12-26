@@ -708,25 +708,160 @@ body.kbd-open .mic-btn {
   cursor: crosshair;
 }
 
-.zoom-pill {
+.touch-layer.pan-mode {
+  cursor: grab;
+}
+
+.touch-layer.pan-mode:active {
+  cursor: grabbing;
+}
+
+/* Floating Camera Zoom + Snap + Mini Analog HUD */
+.cam-top {
   position: absolute;
   top: 8px;
   right: 8px;
   z-index: 4;
+  display: flex;
+  align-items: center;
+  max-width: calc(100% - 16px);
+}
+
+.cam-trigger {
   min-height: 30px;
-  padding: 0 10px;
+  min-width: 30px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(10, 11, 13, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.cam-trigger.zoomed {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: rgba(10, 11, 13, 0.86);
+}
+
+.cam-trigger.hidden {
+  display: none;
+}
+
+.cam-bar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
-  background: rgba(10, 11, 13, 0.85);
+  background: rgba(10, 11, 13, 0.88);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.cam-bar.hidden {
+  display: none;
+}
+
+.cam-btn {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--surface-2);
   color: var(--text);
   font-family: var(--mono);
   font-size: 12px;
   font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
 }
 
-.zoom-pill.hidden {
+.cam-btn:active {
+  background: var(--surface-3);
+}
+
+.cam-btn.zoom-val {
+  background: transparent;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.cam-btn.active {
+  background: var(--text);
+  color: var(--ink-on-light);
+}
+
+.cam-btn.close {
+  color: #fca5a5;
+  background: transparent;
+  font-size: 14px;
+}
+
+.cam-stick {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  width: 78px;
+  height: 78px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(238, 241, 246, 0.24);
+  background: rgba(12, 14, 18, 0.66);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cam-stick.active {
+  border-color: rgba(238, 241, 246, 0.55);
+  background: rgba(18, 20, 26, 0.8);
+}
+
+.cam-stick.hidden {
   display: none;
+}
+
+.cam-dot {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(238, 241, 246, 0.35);
+  pointer-events: none;
+}
+
+.cam-dot.up { top: 7px; }
+.cam-dot.down { bottom: 7px; }
+.cam-dot.left { left: 7px; }
+.cam-dot.right { right: 7px; }
+
+.cam-knob {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgba(238, 241, 246, 0.88);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  will-change: transform;
 }
 
 .vnc-overlay {
@@ -838,7 +973,7 @@ body.force-landscape .screen-ws-row {
 .toast {
   position: fixed;
   left: 50%;
-  top: calc(52px + var(--safe-top));
+  top: calc(94px + var(--safe-top));
   transform: translateX(-50%) translateY(-6px);
   background: var(--surface-3);
   color: var(--text);
@@ -909,6 +1044,16 @@ body.force-landscape .screen-ws-row {
   .lk-key.fn {
     height: 22px;
   }
+  .cam-stick {
+    width: 68px;
+    height: 68px;
+    right: 10px;
+    bottom: 8px;
+  }
+  .cam-knob {
+    width: 26px;
+    height: 26px;
+  }
 }
 
 body.force-landscape .topbar {
@@ -932,6 +1077,16 @@ body.force-landscape .lk-key {
 }
 body.force-landscape .lk-key.fn {
   height: 22px;
+}
+body.force-landscape .cam-stick {
+  width: 68px;
+  height: 68px;
+  right: 10px;
+  bottom: 8px;
+}
+body.force-landscape .cam-knob {
+  width: 26px;
+  height: 26px;
 }
 body.force-landscape .quick-keys {
   padding: 3px calc(10px + var(--safe-bottom)) 3px calc(10px + var(--safe-top));

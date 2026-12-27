@@ -43,6 +43,12 @@ export function wsUrl(path: string): string {
 }
 
 let toastTimer: number | undefined;
+export function dismissToast(): void {
+  window.clearTimeout(toastTimer);
+  const el = document.getElementById('rd-toast');
+  el?.classList.remove('show');
+}
+
 export function showToast(message: string): void {
   let el = document.getElementById('rd-toast');
   if (!el) {

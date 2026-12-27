@@ -1,4 +1,4 @@
-import { api, showToast, wsUrl } from './api';
+import { api, dismissToast, showToast, wsUrl } from './api';
 import { CODE_TO_EVDEV, createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createVirtualMicStreamer } from './mic_stream';
 import { MIC_SVG, STOP_SVG } from './voice';
@@ -30,6 +30,10 @@ interface WorkspaceItem {
 
 interface HyprStateResponse {
   active_id: number;
+  laptop_ws_id?: number | null;
+  laptop_ws_title?: string;
+  phone_ws_title?: string;
+  dual_active?: boolean;
   active_title: string;
   workspaces: WorkspaceItem[];
 }
@@ -38,6 +42,10 @@ interface HyprActionResponse {
   ok: boolean;
   label: string;
   active_id: number;
+  laptop_ws_id?: number | null;
+  laptop_ws_title?: string;
+  phone_ws_title?: string;
+  dual_active?: boolean;
   workspaces: WorkspaceItem[];
 }
 
@@ -105,7 +113,14 @@ function saveSettings(s: RemoteSettings): void {
 
 export function createRemotePanel(opts: {
   onStatusChange: (connected: boolean) => void;
-  onWorkspaceChange: (activeId: number, workspaces: WorkspaceItem[]) => void;
+  onWorkspaceChange: (
+    activeId: number,
+    workspaces: WorkspaceItem[],
+    dualActive?: boolean,
+    laptopWsId?: number | null,
+    laptopWsTitle?: string,
+    phoneWsTitle?: string,
+  ) => void;
   onToggleLandscape: () => void;
 }): RemoteController {
   let settings = loadSettings();
@@ -512,7 +527,14 @@ export function createRemotePanel(opts: {
       const st = await api<HyprStateResponse>('/api/hypr/state');
       activeWs = st.active_id;
       workspaces = st.workspaces;
-      opts.onWorkspaceChange(activeWs, workspaces);
+      opts.onWorkspaceChange(
+        activeWs,
+        workspaces,
+        st.dual_active,
+        st.laptop_ws_id ?? null,
+        st.laptop_ws_title ?? '',
+        st.phone_ws_title ?? '',
+      );
       renderWorkspaces();
     } catch {
       // ignore transiently
@@ -537,7 +559,14 @@ export function createRemotePanel(opts: {
       });
       activeWs = res.active_id;
       workspaces = res.workspaces;
-      opts.onWorkspaceChange(activeWs, workspaces);
+      opts.onWorkspaceChange(
+        activeWs,
+        workspaces,
+        res.dual_active,
+        res.laptop_ws_id ?? null,
+        res.laptop_ws_title ?? '',
+        res.phone_ws_title ?? '',
+      );
       renderWorkspaces();
       if (notify) showToast(res.label);
       if (
@@ -564,6 +593,7 @@ export function createRemotePanel(opts: {
     try {
       await dispatchHypr('type_text', text);
       typeInputEl.value = '';
+      if (sendBtn) sendBtn.textContent = '↵';
     } finally {
       if (sendBtn) sendBtn.disabled = false;
     }
@@ -1380,6 +1410,14 @@ export function createRemotePanel(opts: {
       scBar.appendChild(b);
     }
 
+    const closeSc = document.createElement('button');
+    closeSc.type = 'button';
+    closeSc.className = 'qkey';
+    closeSc.textContent = '×';
+    closeSc.setAttribute('aria-label', 'Tutup shortcut');
+    closeSc.addEventListener('click', () => scBar.classList.add('hidden'));
+    scBar.appendChild(closeSc);
+
     container.append(scBar, moveBar);
 
     // 6. Workspace & Navigation Row (consistent with Screen!)
@@ -1491,6 +1529,9 @@ export function createRemotePanel(opts: {
     sendBtn.textContent = '↵';
     sendBtn.title = 'Kirim teks / Enter';
 
+    typeInputEl.addEventListener('input', () => {
+      sendBtn.textContent = typeInputEl?.value.trim() ? 'Kirim' : '↵';
+    });
     typeInputEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1627,8 +1668,17 @@ export function createRemotePanel(opts: {
     mount,
     onActivate() {
       active = true;
-      // Stop wayvnc completely so Remote mode runs with 0% GPU/video overhead
-      void api('/api/vnc/stop', { method: 'POST' }).catch(() => {});
+      // Stop wayvnc AND cleanly remove Dual virtual display so zero phantom screens remain in Remote mode
+      void api<{ exited_dual?: boolean }>('/api/vnc/stop', { method: 'POST' })
+        .then((res) => {
+          if (res?.exited_dual) {
+            showToast('Dual dimatikan — semua layar kembali ke Laptop');
+          }
+          if (active) {
+            void refreshWorkspaces();
+          }
+        })
+        .catch(() => {});
       connectWs();
       void refreshWorkspaces();
       void refreshRemoteStatus();
@@ -1647,6 +1697,7 @@ export function createRemotePanel(opts: {
     },
     openSettingsMenu() {
       if (!settingsBackdropEl) return;
+      if (settingsBackdropEl.classList.contains('hidden')) dismissToast();
       renderSettingsFn?.();
       settingsBackdropEl.classList.toggle('hidden');
     },

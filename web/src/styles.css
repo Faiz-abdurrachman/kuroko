@@ -227,19 +227,27 @@ body.kbd-open .mic-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: calc(5px + var(--safe-top)) calc(10px + var(--safe-right)) 5px calc(10px + var(--safe-left));
+  gap: 5px;
+  padding: calc(5px + var(--safe-top)) calc(8px + var(--safe-right)) 5px calc(8px + var(--safe-left));
   min-height: calc(44px + var(--safe-top));
   background: var(--bg);
   border-bottom: 1px solid var(--border);
+  flex-wrap: nowrap;
 }
 
 .topbar-left,
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
+  flex-shrink: 0;
+}
+
+.topbar-right .btn.sm {
+  white-space: nowrap;
+  padding: 0 8px;
+  flex-shrink: 0;
 }
 
 .status-dot {
@@ -269,13 +277,13 @@ body.kbd-open .mic-btn {
 
 .tab-btn {
   min-height: 32px;
-  padding: 0 9px;
+  padding: 0 7.5px;
   border: none;
   border-radius: 7px;
   background: transparent;
   color: var(--text-muted);
   font-family: var(--sans);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -707,6 +715,57 @@ body.kbd-open .mic-btn {
   font-weight: 650;
 }
 
+.popover-item.warn-exit {
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
+.popover-sub {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  padding: 0 4px 2px;
+}
+
+.dual-map {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  padding: 8px 9px;
+}
+
+.dual-slot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dual-slot-tag {
+  flex-shrink: 0;
+  min-width: 48px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.dual-slot-val {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .btn.dual-pill {
   border-color: rgba(34, 197, 94, 0.55);
   color: #86efac;
@@ -716,19 +775,21 @@ body.kbd-open .mic-btn {
 .ws-pill.on-laptop {
   position: relative;
   border-style: dashed;
-  border-color: rgba(134, 239, 172, 0.5);
+  border-color: rgba(134, 239, 172, 0.58);
   color: var(--text);
+  padding-right: 13px;
 }
 
 .ws-pill.on-laptop::after {
-  content: '';
+  content: 'L';
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--green);
+  top: 2px;
+  right: 3px;
+  font-family: var(--mono);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  color: #86efac;
 }
 
 /* Screen (Hyprland VNC) Panel */

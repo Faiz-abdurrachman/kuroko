@@ -201,8 +201,8 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
   if (/^(mute|bisu|matikan suara)$/.test(t)) return { type: 'hypr', action: 'vol_mute' };
   if (/kunci\s+layar|lock\s+screen/.test(t)) return { type: 'hypr', action: 'lock' };
 
-  // 8. On Screen tab, try matching user's live Hyprland binds dynamically
-  if (activeTab === 'screen') {
+  // 8. On Screen/Remote tabs, try matching user's live Hyprland binds dynamically
+  if (activeTab === 'screen' || activeTab === 'remote') {
     return { type: 'hypr', action: 'match_bind', arg: rawText.trim() };
   }
 

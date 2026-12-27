@@ -213,6 +213,9 @@ function renderShell(): void {
   let activeTab: ActiveTab = 'screen';
   let activeWsId = 1;
   let dualActive = false;
+  let screenOnline = true;
+  let termOnline = true;
+  let remoteOnline = false;
   let termCtrl: TerminalController | null = null;
   let screenCtrl: ScreenController | null = null;
   let remoteCtrl: RemoteController | null = null;
@@ -252,6 +255,12 @@ function renderShell(): void {
   const rotateBtn = document.getElementById('top-rotate') as HTMLButtonElement;
   const tabBtns = appEl.querySelectorAll<HTMLButtonElement>('.tab-btn');
 
+  function syncTopDot(): void {
+    const online =
+      activeTab === 'screen' ? screenOnline : activeTab === 'term' ? termOnline : remoteOnline;
+    dotEl.className = `status-dot ${online ? 'online' : 'offline'}`;
+  }
+
   function updateContextButton(wsId?: number, isDual?: boolean): void {
     if (wsId !== undefined) activeWsId = wsId;
     if (isDual !== undefined) dualActive = isDual;
@@ -266,7 +275,7 @@ function renderShell(): void {
       contextBtn.classList.remove('dual-pill');
       contextBtn.disabled = false;
     } else {
-      contextBtn.textContent = dualActive ? `Dual · ${activeWsId} ▾` : `WS ${activeWsId} ▾`;
+      contextBtn.textContent = dualActive ? `Dual ${activeWsId}▾` : `WS ${activeWsId}▾`;
       contextBtn.title = 'Mode layar Mirror / Dual & Kualitas Stream';
       contextBtn.classList.toggle('dual-pill', dualActive);
       contextBtn.disabled = false;
@@ -284,6 +293,7 @@ function renderShell(): void {
 
     activeTab = next;
     updateContextButton();
+    syncTopDot();
     if (next === 'term') termCtrl?.onActivate();
     if (next === 'screen') screenCtrl?.onActivate();
     if (next === 'remote') remoteCtrl?.onActivate();
@@ -320,7 +330,12 @@ function renderShell(): void {
       case 'hypr':
         try {
           const res = await api<
-            HyprActionResponse & { dual_active?: boolean; laptop_ws_id?: number | null }
+            HyprActionResponse & {
+              dual_active?: boolean;
+              laptop_ws_id?: number | null;
+              laptop_ws_title?: string;
+              phone_ws_title?: string;
+            }
           >('/api/hypr/action', {
             method: 'POST',
             body: JSON.stringify({ action: intent.action, arg: intent.arg }),
@@ -330,6 +345,8 @@ function renderShell(): void {
             res.workspaces,
             res.dual_active,
             res.laptop_ws_id,
+            res.laptop_ws_title,
+            res.phone_ws_title,
           );
           remoteCtrl?.updateWorkspaces(res.active_id, res.workspaces);
           showToast(res.label);
@@ -342,14 +359,19 @@ function renderShell(): void {
 
   screenCtrl = createScreenPanel({
     onWorkspaceChange: (wsId, isDual) => updateContextButton(wsId, isDual),
+    onConnectionChange: (online) => {
+      screenOnline = online;
+      if (activeTab === 'screen') syncTopDot();
+    },
   });
   screenCtrl.mount(document.getElementById('panel-screen')!);
 
   termCtrl = createTerminalPanel({
     voice,
     onStatus: (online, session) => {
-      dotEl.className = `status-dot ${online ? 'online' : 'offline'}`;
+      termOnline = online;
       if (activeTab === 'term') {
+        syncTopDot();
         contextBtn.textContent = `${session} ▾`;
       }
     },
@@ -359,13 +381,12 @@ function renderShell(): void {
 
   remoteCtrl = createRemotePanel({
     onStatusChange: (connected) => {
-      if (activeTab === 'remote') {
-        dotEl.className = `status-dot ${connected ? 'online' : 'offline'}`;
-      }
+      remoteOnline = connected;
+      if (activeTab === 'remote') syncTopDot();
     },
-    onWorkspaceChange: (wsId, list) => {
+    onWorkspaceChange: (wsId, list, isDual, laptopWs, laptopTitle, phoneTitle) => {
       activeWsId = wsId;
-      screenCtrl?.updateWorkspaces(wsId, list);
+      screenCtrl?.updateWorkspaces(wsId, list, isDual, laptopWs, laptopTitle, phoneTitle);
     },
     onToggleLandscape: () => {
       void setLandscapeLock(!lockedLandscape, rotateBtn, () => termCtrl?.fit());

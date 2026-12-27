@@ -2,7 +2,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
-import { api, showToast, wsUrl } from './api';
+import { api, dismissToast, showToast, wsUrl } from './api';
 import { MIC_SVG, STOP_SVG, VoiceListener } from './voice';
 
 export interface TmuxSession {
@@ -446,6 +446,7 @@ export function createTerminalPanel(opts: {
     sendCommand,
     setPromptText,
     openMenu() {
+      if (popoverBackdropEl?.classList.contains('hidden')) dismissToast();
       void refreshSessions();
       popoverBackdropEl?.classList.toggle('hidden');
     },

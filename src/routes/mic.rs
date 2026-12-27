@@ -158,7 +158,7 @@ async fn handle_virtual_mic(socket: WebSocket, state: Arc<AppState>, trigger_agy
 
     if trigger_agy {
         tokio::time::sleep(Duration::from_millis(80)).await;
-        trigger_voice_hotkey(custom_hook).await;
+        trigger_voice_hotkey(custom_hook, None).await;
         info!("virtual mic linked & active + triggered voice hotkey");
     }
 
@@ -189,7 +189,7 @@ async fn handle_virtual_mic(socket: WebSocket, state: Arc<AppState>, trigger_agy
                             if trigger_agy && !voice_stopped {
                                 voice_stopped = true;
                                 tokio::time::sleep(Duration::from_millis(200)).await;
-                                trigger_voice_hotkey(custom_hook).await;
+                                trigger_voice_hotkey(custom_hook, None).await;
                                 tokio::time::sleep(Duration::from_millis(320)).await;
                             }
                             break;
@@ -203,7 +203,7 @@ async fn handle_virtual_mic(socket: WebSocket, state: Arc<AppState>, trigger_agy
     }
 
     if trigger_agy && !voice_stopped {
-        trigger_voice_hotkey(custom_hook).await;
+        trigger_voice_hotkey(custom_hook, None).await;
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 

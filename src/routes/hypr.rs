@@ -1,6 +1,6 @@
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::process::Command;
 
 use crate::{
@@ -10,11 +10,17 @@ use crate::{
     state::{AppState, VIRTUAL_OUTPUT_NAME},
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct HyprWorkspaceRaw {
     id: i32,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
+    monitor: String,
+    #[serde(default)]
     windows: u32,
+    #[serde(default)]
+    lastwindow: String,
     #[serde(default)]
     lastwindowtitle: String,
 }
@@ -31,6 +37,39 @@ struct HyprActiveWindowRaw {
     fullscreen: i32,
     #[serde(default, rename = "fullscreenClient")]
     fullscreen_client: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct HyprClientWorkspaceRef {
+    id: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HyprClientRaw {
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub class: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub at: [i32; 2],
+    #[serde(default)]
+    pub size: [i32; 2],
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub fullscreen: i32,
+    #[serde(default, rename = "fullscreenClient")]
+    pub fullscreen_client: i32,
+    #[serde(default)]
+    workspace: HyprClientWorkspaceRef,
+}
+
+#[derive(Debug, Deserialize)]
+struct HyprIntOptionRaw {
+    #[serde(default)]
+    int: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +92,10 @@ struct HyprMonitorRaw {
     name: String,
     width: u32,
     height: u32,
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
     #[serde(rename = "activeWorkspace")]
     active_workspace: HyprMonitorWorkspaceRef,
 }
@@ -62,6 +105,8 @@ pub struct MonitorInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub x: i32,
+    pub y: i32,
     pub active_ws: i32,
 }
 
@@ -77,6 +122,8 @@ pub struct WorkspaceItem {
 pub struct HyprStateResponse {
     pub active_id: i32,
     pub laptop_ws_id: Option<i32>,
+    pub laptop_ws_title: String,
+    pub phone_ws_title: String,
     pub dual_active: bool,
     pub active_title: String,
     pub workspaces: Vec<WorkspaceItem>,
@@ -94,6 +141,8 @@ pub struct HyprActionResponse {
     pub label: String,
     pub active_id: i32,
     pub laptop_ws_id: Option<i32>,
+    pub laptop_ws_title: String,
+    pub phone_ws_title: String,
     pub dual_active: bool,
     pub workspaces: Vec<WorkspaceItem>,
 }
@@ -131,9 +180,42 @@ pub async fn read_monitors() -> Vec<MonitorInfo> {
             name: m.name,
             width: m.width,
             height: m.height,
+            x: m.x,
+            y: m.y,
             active_ws: m.active_workspace.id,
         })
         .collect()
+}
+
+async fn read_workspaces_raw() -> Vec<HyprWorkspaceRaw> {
+    let Ok(raw) = run_hyprctl(&["workspaces", "-j"]).await else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<HyprWorkspaceRaw>>(&raw).unwrap_or_default()
+}
+
+async fn read_clients() -> Vec<HyprClientRaw> {
+    let Ok(raw) = run_hyprctl(&["clients", "-j"]).await else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<HyprClientRaw>>(&raw).unwrap_or_default()
+}
+
+pub async fn read_no_warps() -> bool {
+    let Ok(raw) = run_hyprctl(&["getoption", "cursor:no_warps", "-j"]).await else {
+        return false;
+    };
+    serde_json::from_str::<HyprIntOptionRaw>(&raw)
+        .map(|o| o.int != 0)
+        .unwrap_or(false)
+}
+
+fn no_warps_restore_cmd(orig: bool) -> &'static str {
+    if orig {
+        "keyword cursor:no_warps true"
+    } else {
+        "keyword cursor:no_warps false"
+    }
 }
 
 pub fn pick_primary_monitor(monitors: &[MonitorInfo]) -> Option<&MonitorInfo> {
@@ -153,29 +235,241 @@ pub fn find_virtual_monitor(monitors: &[MonitorInfo]) -> Option<&MonitorInfo> {
     monitors.iter().find(|m| m.name == VIRTUAL_OUTPUT_NAME)
 }
 
-/// Move workspace `target_ws` onto `kuroko-phone` and activate it without disturbing the laptop monitor.
+/// Short human-readable label for a window (used in Dual slot map & toasts).
+pub fn format_window_label(class: &str, title: &str) -> String {
+    let raw_c = class.trim();
+    let nice_c = raw_c
+        .strip_suffix("-browser")
+        .unwrap_or(raw_c)
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw_c)
+        .trim();
+    let t = title.trim();
+    let short_title: String = if t.chars().count() > 26 {
+        let mut s: String = t.chars().take(25).collect();
+        s.push('…');
+        s
+    } else {
+        t.to_owned()
+    };
+    if nice_c.is_empty() && short_title.is_empty() {
+        return "Kosong".to_owned();
+    }
+    if short_title.is_empty() {
+        return nice_c.to_owned();
+    }
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    if nice_c.is_empty() || norm(&short_title).contains(&norm(nice_c)) {
+        return short_title;
+    }
+    format!("{nice_c} · {short_title}")
+}
+
+/// Return the active/last window sitting on `target_ws`, preferring `last_addr` when present.
+fn pick_window_on_workspace(
+    clients: &[HyprClientRaw],
+    target_ws: i32,
+    last_addr: Option<&str>,
+) -> Option<HyprClientRaw> {
+    if let Some(addr) = last_addr.filter(|a| !a.is_empty() && *a != "0x0")
+        && let Some(found) = clients
+            .iter()
+            .find(|c| c.workspace.id == target_ws && c.address == addr)
+    {
+        return Some(found.clone());
+    }
+    clients
+        .iter()
+        .find(|c| c.workspace.id == target_ws && !c.address.is_empty())
+        .cloned()
+}
+
+/// Resolve the target window for keyboard/window actions without stealing laptop focus in Dual mode.
+async fn resolve_target_window(
+    vmon: Option<&MonitorInfo>,
+) -> Option<HyprClientRaw> {
+    if let Some(vm) = vmon {
+        let (ws_list, clients) = tokio::join!(read_workspaces_raw(), read_clients());
+        let last_addr = ws_list
+            .iter()
+            .find(|w| w.id == vm.active_ws)
+            .map(|w| w.lastwindow.as_str());
+        return pick_window_on_workspace(&clients, vm.active_ws, last_addr);
+    }
+
+    let raw = run_hyprctl(&["activewindow", "-j"]).await.ok()?;
+    let win: HyprActiveWindowRaw = serde_json::from_str(&raw).ok()?;
+    if win.address.is_empty() {
+        return None;
+    }
+    Some(HyprClientRaw {
+        address: win.address,
+        class: win.class,
+        title: win.title,
+        fullscreen: win.fullscreen,
+        fullscreen_client: win.fullscreen_client,
+        ..Default::default()
+    })
+}
+
+/// Return a centered `(x, y)` inside `mon` only if a floating window drifted outside visible bounds.
+pub fn compute_clamped_floating_pos(
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    mon: &MonitorInfo,
+) -> Option<(i32, i32)> {
+    let min_x = mon.x;
+    let max_x = mon.x + (mon.width as i32) - 80;
+    let min_y = mon.y;
+    let max_y = mon.y + (mon.height as i32) - 80;
+
+    let out_of_bounds = win_x + win_w < min_x + 80
+        || win_x > max_x
+        || win_y + win_h < min_y + 40
+        || win_y > max_y;
+
+    if !out_of_bounds {
+        return None;
+    }
+
+    let safe_w = win_w.clamp(120, (mon.width as i32).max(120));
+    let safe_h = win_h.clamp(80, (mon.height as i32).max(80));
+    let cx = mon.x + ((mon.width as i32 - safe_w) / 2).max(10);
+    let cy = mon.y + ((mon.height as i32 - safe_h) / 2).max(40);
+    Some((cx, cy))
+}
+
+/// Rescue any floating windows that drifted off-screen after monitor hotplug / workspace moves.
+pub async fn clamp_floating_windows() {
+    let (monitors, ws_list, clients) =
+        tokio::join!(read_monitors(), read_workspaces_raw(), read_clients());
+    if monitors.is_empty() || clients.is_empty() {
+        return;
+    }
+    let primary = pick_primary_monitor(&monitors);
+    for client in clients {
+        if !client.floating || client.address.is_empty() || client.workspace.id <= 0 {
+            continue;
+        }
+        let owner = ws_list
+            .iter()
+            .find(|w| w.id == client.workspace.id)
+            .and_then(|w| monitors.iter().find(|m| m.name == w.monitor))
+            .or(primary);
+        let Some(mon) = owner else {
+            continue;
+        };
+        if let Some((cx, cy)) =
+            compute_clamped_floating_pos(client.at[0], client.at[1], client.size[0], client.size[1], mon)
+        {
+            let spec = format!("exact {cx} {cy},address:{}", client.address);
+            let _ = run_hyprctl(&["dispatch", "movewindowpixel", &spec]).await;
+        }
+    }
+}
+
+/// Move workspace `target_ws` onto `kuroko-phone` and activate it atomically without stealing laptop focus or warping the cursor.
 pub async fn switch_phone_workspace(target_ws: i32) -> Result<(), AppError> {
-    let ws_str = target_ws.to_string();
-    let move_arg = format!("{ws_str} {VIRTUAL_OUTPUT_NAME}");
-    let _ = run_hyprctl(&["dispatch", "moveworkspacetomonitor", &move_arg]).await;
-    run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await?;
-    run_hyprctl(&["dispatch", "workspace", &ws_str]).await?;
+    let monitors = read_monitors().await;
+    let primary_name = pick_primary_monitor(&monitors)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "eDP-1".to_owned());
+    let orig_no_warps = read_no_warps().await;
+
+    let batch = format!(
+        "keyword cursor:no_warps true ; dispatch moveworkspacetomonitor {target_ws} {VIRTUAL_OUTPUT_NAME} ; dispatch focusmonitor {VIRTUAL_OUTPUT_NAME} ; dispatch workspace {target_ws} ; dispatch focusmonitor {primary_name} ; {}",
+        no_warps_restore_cmd(orig_no_warps)
+    );
+    run_hyprctl(&["--batch", &batch]).await?;
+    clamp_floating_windows().await;
     Ok(())
 }
 
+/// Rescue every workspace from `kuroko-phone` back to the primary laptop monitor, remove `kuroko-phone`,
+/// preserve the laptop's active workspace, and re-center any off-screen floating windows.
+pub async fn rescue_and_remove_virtual_output() -> bool {
+    let monitors = read_monitors().await;
+    let has_virtual = find_virtual_monitor(&monitors).is_some();
+    if !has_virtual {
+        return false;
+    }
+
+    let primary = pick_primary_monitor(&monitors).cloned();
+    let orig_no_warps = read_no_warps().await;
+
+    if let Some(pm) = &primary {
+        let ws_list = read_workspaces_raw().await;
+        let mut cmds = vec!["keyword cursor:no_warps true".to_owned()];
+        for ws in ws_list {
+            if ws.id > 0 && ws.monitor == VIRTUAL_OUTPUT_NAME {
+                cmds.push(format!(
+                    "dispatch moveworkspacetomonitor {} {}",
+                    ws.id, pm.name
+                ));
+            }
+        }
+        cmds.push(format!("dispatch focusmonitor {}", pm.name));
+        if pm.active_ws > 0 {
+            cmds.push(format!("dispatch workspace {}", pm.active_ws));
+        }
+        cmds.push(no_warps_restore_cmd(orig_no_warps).to_owned());
+        let _ = run_hyprctl(&["--batch", &cmds.join(" ; ")]).await;
+    }
+
+    let _ = run_hyprctl(&["output", "remove", VIRTUAL_OUTPUT_NAME]).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    if let Some(pm) = &primary {
+        let restore_ws = if pm.active_ws > 0 {
+            format!(
+                "keyword cursor:no_warps true ; dispatch focusmonitor {} ; dispatch workspace {} ; {}",
+                pm.name,
+                pm.active_ws,
+                no_warps_restore_cmd(orig_no_warps)
+            )
+        } else {
+            format!(
+                "keyword cursor:no_warps true ; dispatch focusmonitor {} ; {}",
+                pm.name,
+                no_warps_restore_cmd(orig_no_warps)
+            )
+        };
+        let _ = run_hyprctl(&["--batch", &restore_ws]).await;
+    }
+
+    clamp_floating_windows().await;
+    true
+}
+
 /// Pick the best workspace ID (1..=10) for the virtual phone display that isn't active on the laptop.
+/// Prefers an occupied workspace (with visible windows) so Dual opens with real content instead of a blank screen.
 pub async fn pick_initial_phone_workspace(laptop_ws: i32) -> i32 {
-    let existing: Vec<i32> = run_hyprctl(&["workspaces", "-j"])
-        .await
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<HyprWorkspaceRaw>>(&s).ok())
-        .unwrap_or_default()
-        .into_iter()
+    let ws_list = read_workspaces_raw().await;
+    let mut occupied: Vec<i32> = ws_list
+        .iter()
+        .filter(|w| w.id > 0 && w.id <= 10 && w.id != laptop_ws && w.windows > 0)
+        .map(|w| w.id)
+        .collect();
+    occupied.sort_unstable();
+    if let Some(&first_occ) = occupied.first() {
+        return first_occ;
+    }
+
+    let mut existing: Vec<i32> = ws_list
+        .iter()
         .filter(|w| w.id > 0 && w.id <= 10 && w.id != laptop_ws)
         .map(|w| w.id)
         .collect();
-
-    if let Some(&first_existing) = existing.iter().min() {
+    existing.sort_unstable();
+    if let Some(&first_existing) = existing.first() {
         return first_existing;
     }
 
@@ -183,8 +477,14 @@ pub async fn pick_initial_phone_workspace(laptop_ws: i32) -> i32 {
 }
 
 /// Trigger voice dictation in the focused CLI agent (F5) via configured hook or universal Hyprland sendshortcut.
-pub async fn trigger_voice_hotkey(custom_cmd: Option<&str>) {
+pub async fn trigger_voice_hotkey(custom_cmd: Option<&str>, target_addr: Option<&str>) {
     let wenv = detect_wayland_env();
+
+    if let Some(addr) = target_addr.filter(|a| !a.is_empty()) {
+        let chord = format!(", F5, address:{addr}");
+        let _ = run_hyprctl(&["dispatch", "sendshortcut", &chord]).await;
+        return;
+    }
 
     let hook_path: Option<PathBuf> = custom_cmd
         .filter(|s| !s.trim().is_empty())
@@ -238,32 +538,29 @@ pub async fn read_basic_hypr_summary() -> (i32, String) {
 }
 
 async fn read_state() -> Result<HyprStateResponse, AppError> {
-    let (active_raw, list_raw, win_raw, monitors) = tokio::join!(
+    let (active_raw, ws_list, win_raw, monitors, clients) = tokio::join!(
         run_hyprctl(&["activeworkspace", "-j"]),
-        run_hyprctl(&["workspaces", "-j"]),
+        read_workspaces_raw(),
         run_hyprctl(&["activewindow", "-j"]),
-        read_monitors()
+        read_monitors(),
+        read_clients(),
     );
 
     let active_ws: HyprWorkspaceRaw =
         serde_json::from_str(&active_raw?).unwrap_or(HyprWorkspaceRaw {
             id: 1,
             name: "1".to_owned(),
-            windows: 0,
-            lastwindowtitle: String::new(),
+            ..Default::default()
         });
 
-    let mut workspaces: Vec<WorkspaceItem> = list_raw
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<HyprWorkspaceRaw>>(&s).ok())
-        .unwrap_or_default()
-        .into_iter()
+    let mut workspaces: Vec<WorkspaceItem> = ws_list
+        .iter()
         .filter(|w| w.id > 0)
         .map(|w| WorkspaceItem {
             id: w.id,
-            name: w.name,
+            name: w.name.clone(),
             windows: w.windows,
-            last_title: w.lastwindowtitle,
+            last_title: w.lastwindowtitle.clone(),
         })
         .collect();
 
@@ -295,9 +592,28 @@ async fn read_state() -> Result<HyprStateResponse, AppError> {
         None
     };
 
+    let ws_label = |ws_id: i32| -> String {
+        let last_addr = ws_list
+            .iter()
+            .find(|w| w.id == ws_id)
+            .map(|w| w.lastwindow.as_str());
+        pick_window_on_workspace(&clients, ws_id, last_addr)
+            .map(|c| format_window_label(&c.class, &c.title))
+            .unwrap_or_else(|| "Kosong".to_owned())
+    };
+
+    let laptop_ws_title = laptop_ws_id.map(ws_label).unwrap_or_default();
+    let phone_ws_title = if dual_active {
+        ws_label(active_id)
+    } else {
+        String::new()
+    };
+
     Ok(HyprStateResponse {
         active_id,
         laptop_ws_id,
+        laptop_ws_title,
+        phone_ws_title,
         dual_active,
         active_title,
         workspaces,
@@ -340,6 +656,50 @@ async fn dispatch_bind_or_fallback(
     } else {
         run_hyprctl(&["dispatch", fallback_dispatcher, fallback_arg]).await?;
     }
+    Ok(())
+}
+
+/// Launch a command on the phone's workspace silently in Dual mode so laptop focus stays intact.
+async fn launch_on_target(
+    vmon: Option<&MonitorInfo>,
+    binds: &[HyprBindRaw],
+    desc_needle: &str,
+    fallback_cmd: &str,
+) -> Result<(), AppError> {
+    if let Some(vm) = vmon
+        && vm.active_ws > 0
+    {
+        let cmd = find_bind_by_desc(binds, desc_needle)
+            .filter(|b| b.dispatcher == "exec" && !b.arg.is_empty())
+            .map(|b| b.arg.as_str())
+            .unwrap_or(fallback_cmd);
+        let arg = format!("[workspace {} silent] {cmd}", vm.active_ws);
+        run_hyprctl(&["dispatch", "exec", &arg]).await?;
+        return Ok(());
+    }
+
+    dispatch_bind_or_fallback(binds, desc_needle, "exec", fallback_cmd).await
+}
+
+/// Temporarily focus `kuroko-phone` to run a monitor-relative dispatcher, then immediately restore laptop focus.
+async fn run_on_phone_monitor_preserving_laptop(
+    pmon: Option<&MonitorInfo>,
+    dispatcher: &str,
+    arg: Option<&str>,
+) -> Result<(), AppError> {
+    let primary_name = pmon
+        .map(|m| m.name.as_str())
+        .unwrap_or("eDP-1");
+    let orig_no_warps = read_no_warps().await;
+    let action_cmd = match arg {
+        Some(a) if !a.is_empty() => format!("dispatch {dispatcher} {a}"),
+        _ => format!("dispatch {dispatcher}"),
+    };
+    let batch = format!(
+        "keyword cursor:no_warps true ; dispatch focusmonitor {VIRTUAL_OUTPUT_NAME} ; {action_cmd} ; dispatch focusmonitor {primary_name} ; {}",
+        no_warps_restore_cmd(orig_no_warps)
+    );
+    run_hyprctl(&["--batch", &batch]).await?;
     Ok(())
 }
 
@@ -386,11 +746,8 @@ async fn find_adjacent_phone_ws(cur: i32, laptop_ws: i32, step: i32) -> i32 {
 }
 
 async fn find_empty_phone_ws(laptop_ws: i32) -> i32 {
-    let occupied: std::collections::HashSet<i32> = run_hyprctl(&["workspaces", "-j"])
+    let occupied: std::collections::HashSet<i32> = read_workspaces_raw()
         .await
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<HyprWorkspaceRaw>>(&s).ok())
-        .unwrap_or_default()
         .into_iter()
         .filter(|w| w.id > 0)
         .map(|w| w.id)
@@ -408,30 +765,6 @@ pub async fn run_action(
     let monitors = read_monitors().await;
     let vmon = find_virtual_monitor(&monitors).cloned();
     let pmon = pick_primary_monitor(&monitors).cloned();
-    let dual = vmon.is_some();
-
-    // In Dual mode, actions from Kuroko target the phone's virtual display so the laptop stays untouched
-    if dual
-        && !matches!(
-            payload.action.as_str(),
-            "swap_screens"
-                | "pull_from_laptop"
-                | "vol_up"
-                | "vol_down"
-                | "vol_mute"
-                | "bright_up"
-                | "bright_down"
-                | "media_play_pause"
-                | "media_prev"
-                | "media_next"
-                | "media_seek_back"
-                | "media_seek_fwd"
-                | "dpms_toggle"
-                | "lock"
-        )
-    {
-        let _ = run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await;
-    }
 
     let label = match payload.action.as_str() {
         "ws_next" => {
@@ -439,7 +772,7 @@ pub async fn run_action(
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 let target = find_adjacent_phone_ws(vm.active_ws.max(1), laptop_ws, 1).await;
                 switch_phone_workspace(target).await?;
-                format!("HP → Layar {target}")
+                format!("HP → WS {target}")
             } else {
                 run_hyprctl(&["dispatch", "workspace", "r+1"]).await?;
                 "Layar kanan".to_owned()
@@ -450,7 +783,7 @@ pub async fn run_action(
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 let target = find_adjacent_phone_ws(vm.active_ws.max(1), laptop_ws, -1).await;
                 switch_phone_workspace(target).await?;
-                format!("HP → Layar {target}")
+                format!("HP → WS {target}")
             } else {
                 run_hyprctl(&["dispatch", "workspace", "r-1"]).await?;
                 "Layar kiri".to_owned()
@@ -461,7 +794,7 @@ pub async fn run_action(
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 let target = find_empty_phone_ws(laptop_ws).await;
                 switch_phone_workspace(target).await?;
-                format!("HP → Layar {target}")
+                format!("HP → WS baru ({target})")
             } else {
                 run_hyprctl(&["dispatch", "workspace", "empty"]).await?;
                 "Layar baru".to_owned()
@@ -477,37 +810,49 @@ pub async fn run_action(
             if vmon.is_some() {
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 if num == laptop_ws {
-                    format!("WS {num} aktif di Laptop — pakai ⇄ untuk tukar")
+                    format!("WS {num} sedang dipakai Laptop — buka Dual ▾ untuk tukar")
                 } else {
                     switch_phone_workspace(num).await?;
-                    format!("HP → Layar {num}")
+                    format!("HP → WS {num}")
                 }
             } else {
                 let arg = num.to_string();
                 run_hyprctl(&["dispatch", "workspace", &arg]).await?;
-                format!("Layar {num}")
+                format!("WS {num}")
             }
         }
         "swap_screens" => {
-            if let Some(pm) = &pmon
-                && vmon.is_some()
-            {
-                let pair = format!("{} {}", pm.name, VIRTUAL_OUTPUT_NAME);
-                run_hyprctl(&["dispatch", "swapactiveworkspaces", &pair]).await?;
-                "Layar Laptop ↔ HP ditukar".to_owned()
+            if let (Some(pm), Some(vm)) = (&pmon, &vmon) {
+                let orig_no_warps = read_no_warps().await;
+                let batch = format!(
+                    "keyword cursor:no_warps true ; dispatch swapactiveworkspaces {} {VIRTUAL_OUTPUT_NAME} ; dispatch focusmonitor {} ; {}",
+                    pm.name,
+                    pm.name,
+                    no_warps_restore_cmd(orig_no_warps)
+                );
+                run_hyprctl(&["--batch", &batch]).await?;
+                clamp_floating_windows().await;
+                format!(
+                    "Ditukar · Laptop: WS {} · HP: WS {}",
+                    vm.active_ws, pm.active_ws
+                )
             } else {
                 "Aktifkan mode Dual dulu".to_owned()
             }
         }
         "push_to_laptop" => {
-            if let Some(pm) = &pmon
-                && vmon.is_some()
+            if let (Some(pm), Some(vm)) = (&pmon, &vmon)
                 && pm.active_ws > 0
             {
-                let target = pm.active_ws.to_string();
-                run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await?;
-                run_hyprctl(&["dispatch", "movetoworkspacesilent", &target]).await?;
-                format!("Window dikirim ke Laptop (WS {})", pm.active_ws)
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let app_name = format_window_label(&win.class, &win.title);
+                    let move_spec = format!("{},address:{}", pm.active_ws, win.address);
+                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
+                    clamp_floating_windows().await;
+                    format!("{app_name} → Laptop (WS {})", pm.active_ws)
+                } else {
+                    "Tidak ada window di HP untuk dikirim".to_owned()
+                }
             } else {
                 "Aktifkan mode Dual dulu".to_owned()
             }
@@ -516,11 +861,20 @@ pub async fn run_action(
             if let (Some(pm), Some(vm)) = (&pmon, &vmon)
                 && vm.active_ws > 0
             {
-                let target = vm.active_ws.to_string();
-                run_hyprctl(&["dispatch", "focusmonitor", &pm.name]).await?;
-                run_hyprctl(&["dispatch", "movetoworkspacesilent", &target]).await?;
-                let _ = run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await;
-                format!("Window ditarik ke HP (WS {})", vm.active_ws)
+                let (ws_list, clients) = tokio::join!(read_workspaces_raw(), read_clients());
+                let last_addr = ws_list
+                    .iter()
+                    .find(|w| w.id == pm.active_ws)
+                    .map(|w| w.lastwindow.as_str());
+                if let Some(win) = pick_window_on_workspace(&clients, pm.active_ws, last_addr) {
+                    let app_name = format_window_label(&win.class, &win.title);
+                    let move_spec = format!("{},address:{}", vm.active_ws, win.address);
+                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
+                    clamp_floating_windows().await;
+                    format!("{app_name} → HP (WS {})", vm.active_ws)
+                } else {
+                    "Tidak ada window di Laptop untuk ditarik".to_owned()
+                }
             } else {
                 "Aktifkan mode Dual dulu".to_owned()
             }
@@ -529,10 +883,14 @@ pub async fn run_action(
             if let Some(vm) = &vmon {
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 let target = find_adjacent_phone_ws(vm.active_ws.max(1), laptop_ws, 1).await;
-                let ws_str = target.to_string();
-                run_hyprctl(&["dispatch", "movetoworkspacesilent", &ws_str]).await?;
-                switch_phone_workspace(target).await?;
-                format!("Pindah jendela → {target}")
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let move_spec = format!("{target},address:{}", win.address);
+                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
+                    switch_phone_workspace(target).await?;
+                    format!("Pindah {} → WS {target}", format_window_label(&win.class, &win.title))
+                } else {
+                    "Tidak ada window di HP".to_owned()
+                }
             } else {
                 run_hyprctl(&["dispatch", "movetoworkspace", "r+1"]).await?;
                 "Pindah jendela → kanan".to_owned()
@@ -542,10 +900,14 @@ pub async fn run_action(
             if let Some(vm) = &vmon {
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 let target = find_adjacent_phone_ws(vm.active_ws.max(1), laptop_ws, -1).await;
-                let ws_str = target.to_string();
-                run_hyprctl(&["dispatch", "movetoworkspacesilent", &ws_str]).await?;
-                switch_phone_workspace(target).await?;
-                format!("Pindah jendela → {target}")
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let move_spec = format!("{target},address:{}", win.address);
+                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
+                    switch_phone_workspace(target).await?;
+                    format!("Pindah {} → WS {target}", format_window_label(&win.class, &win.title))
+                } else {
+                    "Tidak ada window di HP".to_owned()
+                }
             } else {
                 run_hyprctl(&["dispatch", "movetoworkspace", "r-1"]).await?;
                 "Pindah jendela → kiri".to_owned()
@@ -558,68 +920,108 @@ pub async fn run_action(
                 .and_then(|s| s.trim().parse::<i32>().ok())
                 .filter(|&n| (1..=10).contains(&n))
                 .ok_or_else(|| AppError::BadRequest("Workspace must be 1..10".to_owned()))?;
-            let arg = num.to_string();
-            if vmon.is_some() {
+            if let Some(vm) = &vmon {
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
-                if num == laptop_ws {
-                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &arg]).await?;
-                    format!("Window dikirim ke Laptop (WS {num})")
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let app_name = format_window_label(&win.class, &win.title);
+                    let move_spec = format!("{num},address:{}", win.address);
+                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
+                    if num == laptop_ws {
+                        clamp_floating_windows().await;
+                        format!("{app_name} → Laptop (WS {num})")
+                    } else {
+                        switch_phone_workspace(num).await?;
+                        format!("Pindah {app_name} → WS {num}")
+                    }
                 } else {
-                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &arg]).await?;
-                    switch_phone_workspace(num).await?;
-                    format!("Pindah jendela → {num}")
+                    "Tidak ada window di HP".to_owned()
                 }
             } else {
+                let arg = num.to_string();
                 run_hyprctl(&["dispatch", "movetoworkspace", &arg]).await?;
-                format!("Pindah jendela → {num}")
+                format!("Pindah jendela → WS {num}")
             }
         }
         "move_ws_empty" => {
-            if vmon.is_some() {
+            if let Some(vm) = &vmon {
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 let target = find_empty_phone_ws(laptop_ws).await;
-                let arg = target.to_string();
-                run_hyprctl(&["dispatch", "movetoworkspacesilent", &arg]).await?;
-                switch_phone_workspace(target).await?;
-                format!("Pindah jendela → {target}")
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let move_spec = format!("{target},address:{}", win.address);
+                    run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
+                    switch_phone_workspace(target).await?;
+                    format!("Pindah {} → WS {target}", format_window_label(&win.class, &win.title))
+                } else {
+                    "Tidak ada window di HP".to_owned()
+                }
             } else {
                 run_hyprctl(&["dispatch", "movetoworkspace", "empty"]).await?;
                 "Pindah jendela → baru".to_owned()
             }
         }
         "focus_left" => {
-            run_hyprctl(&["dispatch", "movefocus", "l"]).await?;
+            if vmon.is_some() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "movefocus", Some("l")).await?;
+            } else {
+                run_hyprctl(&["dispatch", "movefocus", "l"]).await?;
+            }
             "Fokus kiri".to_owned()
         }
         "focus_right" => {
-            run_hyprctl(&["dispatch", "movefocus", "r"]).await?;
+            if vmon.is_some() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "movefocus", Some("r")).await?;
+            } else {
+                run_hyprctl(&["dispatch", "movefocus", "r"]).await?;
+            }
             "Fokus kanan".to_owned()
         }
         "focus_up" => {
-            run_hyprctl(&["dispatch", "movefocus", "u"]).await?;
+            if vmon.is_some() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "movefocus", Some("u")).await?;
+            } else {
+                run_hyprctl(&["dispatch", "movefocus", "u"]).await?;
+            }
             "Fokus atas".to_owned()
         }
         "focus_down" => {
-            run_hyprctl(&["dispatch", "movefocus", "d"]).await?;
+            if vmon.is_some() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "movefocus", Some("d")).await?;
+            } else {
+                run_hyprctl(&["dispatch", "movefocus", "d"]).await?;
+            }
             "Fokus bawah".to_owned()
         }
         "cycle_window" => {
-            run_hyprctl(&["dispatch", "cyclenext"]).await?;
+            if vmon.is_some() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "cyclenext", None).await?;
+            } else {
+                run_hyprctl(&["dispatch", "cyclenext"]).await?;
+            }
             "Ganti jendela".to_owned()
         }
         "fullscreen" => {
-            run_hyprctl(&["dispatch", "fullscreen", "0"]).await?;
+            if let Some(vm) = &vmon {
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let arg = format!("0,address:{}", win.address);
+                    run_hyprctl(&["dispatch", "fullscreen", &arg]).await?;
+                }
+            } else {
+                run_hyprctl(&["dispatch", "fullscreen", "0"]).await?;
+            }
             "Fullscreen".to_owned()
         }
         "fake_fullscreen" => {
-            let win_raw = run_hyprctl(&["activewindow", "-j"]).await.unwrap_or_default();
-            let win: HyprActiveWindowRaw = serde_json::from_str(&win_raw).unwrap_or_default();
+            let win = resolve_target_window(vmon.as_ref()).await.unwrap_or_default();
             let target = if win.fullscreen == 0 && win.fullscreen_client == 2 {
                 "0 0"
             } else {
                 "0 2"
             };
-            run_hyprctl(&["dispatch", "fullscreenstate", target]).await?;
+            if vmon.is_some() && !win.address.is_empty() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "fullscreenstate", Some(target)).await?;
+            } else {
+                run_hyprctl(&["dispatch", "fullscreenstate", target]).await?;
+            }
             "Fullscreen dalam window".to_owned()
         }
         "dpms_toggle" => {
@@ -627,41 +1029,62 @@ pub async fn run_action(
             "Toggle layar laptop".to_owned()
         }
         "toggle_floating" => {
-            run_hyprctl(&["dispatch", "togglefloating"]).await?;
+            if let Some(vm) = &vmon {
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let arg = format!("address:{}", win.address);
+                    run_hyprctl(&["dispatch", "togglefloating", &arg]).await?;
+                }
+            } else {
+                run_hyprctl(&["dispatch", "togglefloating"]).await?;
+            }
             "Toggle floating".to_owned()
         }
         "scratchpad" => {
-            run_hyprctl(&["dispatch", "togglespecialworkspace"]).await?;
+            if vmon.is_some() {
+                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "togglespecialworkspace", None).await?;
+            } else {
+                run_hyprctl(&["dispatch", "togglespecialworkspace"]).await?;
+            }
             "Scratchpad".to_owned()
         }
         "close_window" => {
-            let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "close focused window", "killactive", "").await?;
-            "Tutup jendela".to_owned()
+            if let Some(vm) = &vmon {
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let arg = format!("address:{}", win.address);
+                    run_hyprctl(&["dispatch", "closewindow", &arg]).await?;
+                    format!("Tutup {}", format_window_label(&win.class, &win.title))
+                } else {
+                    "Tidak ada window di HP".to_owned()
+                }
+            } else {
+                let binds = read_live_binds().await;
+                dispatch_bind_or_fallback(&binds, "close focused window", "killactive", "").await?;
+                "Tutup jendela".to_owned()
+            }
         }
         "open_terminal" => {
             let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "terminal emulator", "exec", "kitty").await?;
+            launch_on_target(vmon.as_ref(), &binds, "terminal emulator", "kitty").await?;
             "Buka terminal".to_owned()
         }
         "open_browser" => {
             let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "web browser", "exec", "chromium").await?;
+            launch_on_target(vmon.as_ref(), &binds, "web browser", "chromium").await?;
             "Buka browser".to_owned()
         }
         "open_editor" => {
             let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "text editor", "exec", "code").await?;
+            launch_on_target(vmon.as_ref(), &binds, "text editor", "code").await?;
             "Buka editor".to_owned()
         }
         "open_files" => {
             let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "file explorer", "exec", "dolphin").await?;
+            launch_on_target(vmon.as_ref(), &binds, "file explorer", "dolphin").await?;
             "Buka file manager".to_owned()
         }
         "app_launcher" => {
             let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "application finder", "exec", "rofi -show drun")
+            launch_on_target(vmon.as_ref(), &binds, "application finder", "rofi -show drun")
                 .await?;
             "App launcher".to_owned()
         }
@@ -716,15 +1139,27 @@ pub async fn run_action(
             "Maju 10 detik".to_owned()
         }
         "agy_voice" => {
-            trigger_voice_hotkey(state.config.voice_trigger_cmd.as_deref()).await;
+            let target_addr = if vmon.is_some() {
+                resolve_target_window(vmon.as_ref()).await.map(|w| w.address)
+            } else {
+                None
+            };
+            trigger_voice_hotkey(state.config.voice_trigger_cmd.as_deref(), target_addr.as_deref()).await;
             "Voice (F5)".to_owned()
         }
         "show_tmux" => {
             let raw = payload.arg.as_deref().unwrap_or("vibe");
             let session = crate::routes::terminal::validate_session_name(raw)?;
-            let exec_cmd = format!(
-                "kitty --title 'agy ({session})' -e tmux new-session -A -s {session}"
-            );
+            let exec_cmd = if let Some(vm) = &vmon
+                && vm.active_ws > 0
+            {
+                format!(
+                    "[workspace {} silent] kitty --title 'agy ({session})' -e tmux new-session -A -s {session}",
+                    vm.active_ws
+                )
+            } else {
+                format!("kitty --title 'agy ({session})' -e tmux new-session -A -s {session}")
+            };
             run_hyprctl(&["dispatch", "exec", &exec_cmd]).await?;
             format!("Terminal '{session}' dibuka di layar")
         }
@@ -753,25 +1188,22 @@ pub async fn run_action(
             }
             let _ = child.wait().await;
 
-            let win_raw = run_hyprctl(&["activewindow", "-j"]).await.unwrap_or_default();
-            let win: HyprActiveWindowRaw = serde_json::from_str(&win_raw).unwrap_or_default();
-
-            let paste_chord = if is_terminal_class(&win.class) {
-                format!("CTRL SHIFT, V, address:{}", win.address)
-            } else {
-                format!("CTRL, V, address:{}", win.address)
-            };
-
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-            if !win.address.is_empty() {
+            if let Some(win) = resolve_target_window(vmon.as_ref()).await {
+                let paste_chord = if is_terminal_class(&win.class) {
+                    format!("CTRL SHIFT, V, address:{}", win.address)
+                } else {
+                    format!("CTRL, V, address:{}", win.address)
+                };
+                tokio::time::sleep(Duration::from_millis(60)).await;
                 let _ = run_hyprctl(&["dispatch", "sendshortcut", &paste_chord]).await;
+                "Terkirim ke layar".to_owned()
+            } else {
+                "Tidak ada window aktif".to_owned()
             }
-            "Terkirim ke layar".to_owned()
         }
         "send_key" => {
             let key = payload.arg.as_deref().unwrap_or("Return");
-            let win_raw = run_hyprctl(&["activewindow", "-j"]).await.unwrap_or_default();
-            let win: HyprActiveWindowRaw = serde_json::from_str(&win_raw).unwrap_or_default();
+            let win = resolve_target_window(vmon.as_ref()).await.unwrap_or_default();
 
             if key == "clear_prompt" {
                 if !win.address.is_empty() {
@@ -782,7 +1214,7 @@ pub async fn run_action(
                             &format!("CTRL, E, address:{}", win.address),
                         ])
                         .await;
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
                         let _ = run_hyprctl(&[
                             "dispatch",
                             "sendshortcut",
@@ -796,7 +1228,7 @@ pub async fn run_action(
                             &format!("CTRL, A, address:{}", win.address),
                         ])
                         .await;
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
                         let _ = run_hyprctl(&[
                             "dispatch",
                             "sendshortcut",
@@ -899,6 +1331,8 @@ pub async fn run_action(
     let hypr_state = read_state().await.unwrap_or(HyprStateResponse {
         active_id: 1,
         laptop_ws_id: None,
+        laptop_ws_title: String::new(),
+        phone_ws_title: String::new(),
         dual_active: false,
         active_title: String::new(),
         workspaces: Vec::new(),
@@ -909,6 +1343,8 @@ pub async fn run_action(
         label,
         active_id: hypr_state.active_id,
         laptop_ws_id: hypr_state.laptop_ws_id,
+        laptop_ws_title: hypr_state.laptop_ws_title,
+        phone_ws_title: hypr_state.phone_ws_title,
         dual_active: hypr_state.dual_active,
         workspaces: hypr_state.workspaces,
     }))
@@ -925,18 +1361,24 @@ mod tests {
                 name: VIRTUAL_OUTPUT_NAME.to_owned(),
                 width: 1280,
                 height: 720,
+                x: 5000,
+                y: 0,
                 active_ws: 1,
             },
             MonitorInfo {
                 name: "HDMI-A-1".to_owned(),
                 width: 1920,
                 height: 1080,
+                x: 1366,
+                y: 0,
                 active_ws: 3,
             },
             MonitorInfo {
                 name: "eDP-1".to_owned(),
                 width: 1366,
                 height: 768,
+                x: 0,
+                y: 0,
                 active_ws: 2,
             },
         ];
@@ -952,18 +1394,52 @@ mod tests {
                 name: "HEADLESS-2".to_owned(),
                 width: 1280,
                 height: 720,
+                x: 5000,
+                y: 0,
                 active_ws: 4,
             },
             MonitorInfo {
                 name: "DP-1".to_owned(),
                 width: 2560,
                 height: 1440,
+                x: 0,
+                y: 0,
                 active_ws: 1,
             },
         ];
 
         assert_eq!(pick_primary_monitor(&monitors).map(|m| m.name.as_str()), Some("DP-1"));
         assert!(find_virtual_monitor(&monitors).is_none());
+    }
+
+    #[test]
+    fn clamps_offscreen_floating_windows_into_owner_monitor() {
+        let laptop = MonitorInfo {
+            name: "eDP-1".to_owned(),
+            width: 1366,
+            height: 768,
+            x: 0,
+            y: 0,
+            active_ws: 1,
+        };
+        assert_eq!(
+            compute_clamped_floating_pos(-4904, 249, 680, 480, &laptop),
+            Some((343, 144))
+        );
+        assert_eq!(
+            compute_clamped_floating_pos(120, 90, 680, 480, &laptop),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_compact_window_labels() {
+        assert_eq!(format_window_label("", ""), "Kosong");
+        assert_eq!(format_window_label("kitty", "agy (vibe)"), "kitty · agy (vibe)");
+        assert_eq!(
+            format_window_label("brave-browser", "Brave Browser"),
+            "Brave Browser"
+        );
     }
 }
 

@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::{
-    process::{Child, Command},
+    process::Child,
     sync::{Mutex, RwLock},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{auth::SharedRateLimiter, config::Config, env_detect::detect_wayland_env};
+use crate::{auth::SharedRateLimiter, config::Config};
 
 pub const VIRTUAL_OUTPUT_NAME: &str = "kuroko-phone";
+pub const VIRTUAL_OUTPUT_X: u32 = 5000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +70,7 @@ pub struct AppState {
     pub telegram: RwLock<TelegramConfig>,
     pub rate_limiter: SharedRateLimiter,
     pub vnc_child: Mutex<Option<Child>>,
+    pub vnc_op_lock: Mutex<()>,
     pub vnc_gpu_active: RwLock<bool>,
     pub display_mode: RwLock<DisplayMode>,
     pub display_preset: RwLock<DisplayPreset>,
@@ -96,6 +98,7 @@ impl AppState {
             telegram: RwLock::new(telegram),
             rate_limiter: Mutex::new(Default::default()),
             vnc_child: Mutex::new(None),
+            vnc_op_lock: Mutex::new(()),
             vnc_gpu_active: RwLock::new(false),
             display_mode: RwLock::new(DisplayMode::Mirror),
             display_preset: RwLock::new(DisplayPreset::Hd),
@@ -116,25 +119,15 @@ impl AppState {
         }
         drop(bridges);
 
+        let _op = self.vnc_op_lock.lock().await;
+
         let mut vnc = self.vnc_child.lock().await;
         if let Some(mut child) = vnc.take() {
             let _ = child.kill().await;
         }
         drop(vnc);
 
-        // Remove headless virtual monitor if active so no ghost display lingers after shutdown
-        if *self.display_mode.read().await == DisplayMode::Dual {
-            let wenv = detect_wayland_env();
-            let mut cmd = Command::new("hyprctl");
-            cmd.args(["output", "remove", VIRTUAL_OUTPUT_NAME])
-                .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir);
-            if let Some(wd) = &wenv.wayland_display {
-                cmd.env("WAYLAND_DISPLAY", wd);
-            }
-            if let Some(sig) = &wenv.hyprland_signature {
-                cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
-            }
-            let _ = cmd.output().await;
-        }
+        // Always inspect live monitors and rescue workspaces before removing any leftover virtual output
+        crate::routes::hypr::rescue_and_remove_virtual_output().await;
     }
 }

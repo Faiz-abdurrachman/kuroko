@@ -19,7 +19,7 @@ struct HyprWorkspaceRaw {
     lastwindowtitle: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct HyprActiveWindowRaw {
     #[serde(default)]
     title: String,
@@ -27,6 +27,10 @@ struct HyprActiveWindowRaw {
     class: String,
     #[serde(default)]
     address: String,
+    #[serde(default)]
+    fullscreen: i32,
+    #[serde(default, rename = "fullscreenClient")]
+    fullscreen_client: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,6 +219,24 @@ pub async fn trigger_voice_hotkey(custom_cmd: Option<&str>) {
     }
 }
 
+pub async fn read_basic_hypr_summary() -> (i32, String) {
+    let (active_raw, win_raw) = tokio::join!(
+        run_hyprctl(&["activeworkspace", "-j"]),
+        run_hyprctl(&["activewindow", "-j"]),
+    );
+    let active_ws = active_raw
+        .ok()
+        .and_then(|s| serde_json::from_str::<HyprWorkspaceRaw>(&s).ok())
+        .map(|w| w.id)
+        .unwrap_or(1);
+    let active_title = win_raw
+        .ok()
+        .and_then(|s| serde_json::from_str::<HyprActiveWindowRaw>(&s).ok())
+        .map(|w| w.title)
+        .unwrap_or_default();
+    (active_ws, active_title)
+}
+
 async fn read_state() -> Result<HyprStateResponse, AppError> {
     let (active_raw, list_raw, win_raw, monitors) = tokio::join!(
         run_hyprctl(&["activeworkspace", "-j"]),
@@ -392,7 +414,20 @@ pub async fn run_action(
     if dual
         && !matches!(
             payload.action.as_str(),
-            "swap_screens" | "pull_from_laptop" | "vol_up" | "vol_down" | "vol_mute" | "lock"
+            "swap_screens"
+                | "pull_from_laptop"
+                | "vol_up"
+                | "vol_down"
+                | "vol_mute"
+                | "bright_up"
+                | "bright_down"
+                | "media_play_pause"
+                | "media_prev"
+                | "media_next"
+                | "media_seek_back"
+                | "media_seek_fwd"
+                | "dpms_toggle"
+                | "lock"
         )
     {
         let _ = run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await;
@@ -573,8 +608,23 @@ pub async fn run_action(
             "Ganti jendela".to_owned()
         }
         "fullscreen" => {
-            run_hyprctl(&["dispatch", "fullscreen", "1"]).await?;
+            run_hyprctl(&["dispatch", "fullscreen", "0"]).await?;
             "Fullscreen".to_owned()
+        }
+        "fake_fullscreen" => {
+            let win_raw = run_hyprctl(&["activewindow", "-j"]).await.unwrap_or_default();
+            let win: HyprActiveWindowRaw = serde_json::from_str(&win_raw).unwrap_or_default();
+            let target = if win.fullscreen == 0 && win.fullscreen_client == 2 {
+                "0 0"
+            } else {
+                "0 2"
+            };
+            run_hyprctl(&["dispatch", "fullscreenstate", target]).await?;
+            "Fullscreen dalam window".to_owned()
+        }
+        "dpms_toggle" => {
+            run_hyprctl(&["dispatch", "dpms", "toggle"]).await?;
+            "Toggle layar laptop".to_owned()
         }
         "toggle_floating" => {
             run_hyprctl(&["dispatch", "togglefloating"]).await?;
@@ -617,7 +667,7 @@ pub async fn run_action(
         }
         "vol_up" => {
             let binds = read_live_binds().await;
-            dispatch_bind_or_fallback(&binds, "increase volume", "exec", "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+")
+            dispatch_bind_or_fallback(&binds, "increase volume", "exec", "wpctl set-volume -l 1.2 @DEFAULT_AUDIO_SINK@ 5%+")
                 .await?;
             "Volume +".to_owned()
         }
@@ -632,6 +682,38 @@ pub async fn run_action(
             dispatch_bind_or_fallback(&binds, "toggle mute output", "exec", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
                 .await?;
             "Mute".to_owned()
+        }
+        "bright_up" => {
+            let binds = read_live_binds().await;
+            dispatch_bind_or_fallback(&binds, "increase brightness", "exec", "brightnessctl set +5%")
+                .await?;
+            "Kecerahan +".to_owned()
+        }
+        "bright_down" => {
+            let binds = read_live_binds().await;
+            dispatch_bind_or_fallback(&binds, "decrease brightness", "exec", "brightnessctl set 5%-")
+                .await?;
+            "Kecerahan -".to_owned()
+        }
+        "media_play_pause" => {
+            let _ = Command::new("playerctl").arg("play-pause").status().await;
+            "Play / Pause".to_owned()
+        }
+        "media_next" => {
+            let _ = Command::new("playerctl").arg("next").status().await;
+            "Media berikutnya".to_owned()
+        }
+        "media_prev" => {
+            let _ = Command::new("playerctl").arg("previous").status().await;
+            "Media sebelumnya".to_owned()
+        }
+        "media_seek_back" => {
+            let _ = Command::new("playerctl").args(["position", "10-"]).status().await;
+            "Mundur 10 detik".to_owned()
+        }
+        "media_seek_fwd" => {
+            let _ = Command::new("playerctl").args(["position", "10+"]).status().await;
+            "Maju 10 detik".to_owned()
         }
         "agy_voice" => {
             trigger_voice_hotkey(state.config.voice_trigger_cmd.as_deref()).await;
@@ -672,12 +754,7 @@ pub async fn run_action(
             let _ = child.wait().await;
 
             let win_raw = run_hyprctl(&["activewindow", "-j"]).await.unwrap_or_default();
-            let win: HyprActiveWindowRaw =
-                serde_json::from_str(&win_raw).unwrap_or(HyprActiveWindowRaw {
-                    title: String::new(),
-                    class: String::new(),
-                    address: String::new(),
-                });
+            let win: HyprActiveWindowRaw = serde_json::from_str(&win_raw).unwrap_or_default();
 
             let paste_chord = if is_terminal_class(&win.class) {
                 format!("CTRL SHIFT, V, address:{}", win.address)
@@ -694,12 +771,7 @@ pub async fn run_action(
         "send_key" => {
             let key = payload.arg.as_deref().unwrap_or("Return");
             let win_raw = run_hyprctl(&["activewindow", "-j"]).await.unwrap_or_default();
-            let win: HyprActiveWindowRaw =
-                serde_json::from_str(&win_raw).unwrap_or(HyprActiveWindowRaw {
-                    title: String::new(),
-                    class: String::new(),
-                    address: String::new(),
-                });
+            let win: HyprActiveWindowRaw = serde_json::from_str(&win_raw).unwrap_or_default();
 
             if key == "clear_prompt" {
                 if !win.address.is_empty() {

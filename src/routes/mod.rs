@@ -4,6 +4,7 @@ pub mod hypr;
 pub mod mic;
 pub mod notify;
 pub mod ports;
+pub mod remote;
 pub mod system;
 pub mod terminal;
 pub mod vnc;
@@ -34,6 +35,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vnc/stop", post(vnc::vnc_stop))
         .route("/api/vnc/mode", post(vnc::vnc_set_mode))
         .route("/ws/vnc", get(vnc::ws_vnc))
+        .route("/ws/remote", get(remote::ws_remote))
+        .route("/api/remote/status", get(remote::get_status))
+        .route("/api/remote/volume", post(remote::set_volume))
+        .route("/api/remote/brightness", post(remote::set_brightness))
         .route("/ws/mic", get(mic::ws_mic))
         .route("/api/hypr/state", get(hypr::get_state))
         .route("/api/hypr/action", post(hypr::run_action))

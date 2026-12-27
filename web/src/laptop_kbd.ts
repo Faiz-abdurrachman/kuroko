@@ -1,6 +1,8 @@
 export interface LaptopKeyboardOptions {
   sendRawKey: (keysym: number, code: string, down: boolean) => void;
   onClose: () => void;
+  onSystemAction?: (action: string) => void;
+  layout?: 'compact' | 'full';
 }
 
 export interface LaptopKeyboardController {
@@ -10,6 +12,93 @@ export interface LaptopKeyboardController {
   isVisible(): boolean;
   resetModifiers(): void;
 }
+
+export const CODE_TO_EVDEV: Record<string, number> = {
+  Escape: 1,
+  Digit1: 2,
+  Digit2: 3,
+  Digit3: 4,
+  Digit4: 5,
+  Digit5: 6,
+  Digit6: 7,
+  Digit7: 8,
+  Digit8: 9,
+  Digit9: 10,
+  Digit0: 11,
+  Minus: 12,
+  Equal: 13,
+  Backspace: 14,
+  Tab: 15,
+  KeyQ: 16,
+  KeyW: 17,
+  KeyE: 18,
+  KeyR: 19,
+  KeyT: 20,
+  KeyY: 21,
+  KeyU: 22,
+  KeyI: 23,
+  KeyO: 24,
+  KeyP: 25,
+  BracketLeft: 26,
+  BracketRight: 27,
+  Enter: 28,
+  ControlLeft: 29,
+  KeyA: 30,
+  KeyS: 31,
+  KeyD: 32,
+  KeyF: 33,
+  KeyG: 34,
+  KeyH: 35,
+  KeyJ: 36,
+  KeyK: 37,
+  KeyL: 38,
+  Semicolon: 39,
+  Quote: 40,
+  Backquote: 41,
+  ShiftLeft: 42,
+  Backslash: 43,
+  KeyZ: 44,
+  KeyX: 45,
+  KeyC: 46,
+  KeyV: 47,
+  KeyB: 48,
+  KeyN: 49,
+  KeyM: 50,
+  Comma: 51,
+  Period: 52,
+  Slash: 53,
+  ShiftRight: 54,
+  AltLeft: 56,
+  Space: 57,
+  CapsLock: 58,
+  F1: 59,
+  F2: 60,
+  F3: 61,
+  F4: 62,
+  F5: 63,
+  F6: 64,
+  F7: 65,
+  F8: 66,
+  F9: 67,
+  F10: 68,
+  F11: 87,
+  F12: 88,
+  ControlRight: 97,
+  PrintScreen: 99,
+  AltRight: 100,
+  Home: 102,
+  ArrowUp: 103,
+  PageUp: 104,
+  ArrowLeft: 105,
+  ArrowRight: 106,
+  End: 107,
+  ArrowDown: 108,
+  PageDown: 109,
+  Insert: 110,
+  Delete: 111,
+  MetaLeft: 125,
+  MetaRight: 126,
+};
 
 type ModId = 'ctrl' | 'shift' | 'alt' | 'super';
 
@@ -31,6 +120,8 @@ interface KeySpec {
   repeat?: boolean;
   accent?: boolean;
   isLetter?: boolean;
+  sysAction?: string;
+  title?: string;
 }
 
 const MODS: Record<ModId, ModDef> = {
@@ -50,6 +141,15 @@ function charKey(lower: string, upper: string, code: string, isLetter = false): 
     isLetter,
   };
 }
+
+const HW_KEYS: KeySpec[] = [
+  { label: '🔇', keysym: 0, code: '', sysAction: 'vol_mute', title: 'Mute / Unmute' },
+  { label: '🔉', keysym: 0, code: '', sysAction: 'vol_down', title: 'Volume Turun' },
+  { label: '🔊', keysym: 0, code: '', sysAction: 'vol_up', title: 'Volume Naik' },
+  { label: '☀−', keysym: 0, code: '', sysAction: 'bright_down', title: 'Layar Redup' },
+  { label: '☀+', keysym: 0, code: '', sysAction: 'bright_up', title: 'Layar Terang' },
+  { label: '⏯', keysym: 0, code: '', sysAction: 'media_play_pause', title: 'Play / Pause' },
+];
 
 const FN_KEYS: KeySpec[] = [
   { label: 'F1', keysym: 0xffbe, code: 'F1' },
@@ -149,7 +249,7 @@ const MAIN_ROWS: KeySpec[][] = [
 
 export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboardController {
   const root = document.createElement('div');
-  root.className = 'laptop-kbd hidden';
+  root.className = `laptop-kbd hidden${opts.layout === 'full' ? ' full-mode' : ''}`;
   root.setAttribute('role', 'region');
   root.setAttribute('aria-label', 'Full laptop keyboard');
 
@@ -293,6 +393,11 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
   }
 
   function fireKey(spec: KeySpec): void {
+    if (spec.sysAction) {
+      opts.onSystemAction?.(spec.sysAction);
+      return;
+    }
+
     if (spec.caps) {
       capsOn = !capsOn;
       opts.sendRawKey(spec.keysym, spec.code, true);
@@ -335,6 +440,9 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
     btn.type = 'button';
     btn.className = `lk-key${spec.accent ? ' accent' : ''}${spec.mod || spec.caps ? ' mod' : ''}${extraClass ? ` ${extraClass}` : ''}`;
     btn.textContent = spec.label;
+    if (spec.title) {
+      btn.title = spec.title;
+    }
     if (spec.weight) {
       btn.style.flex = `${spec.weight} 1 0`;
     }
@@ -454,13 +562,18 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
     if (document.visibilityState === 'hidden') resetModifiers();
   });
 
-  // Row 0: pinned Esc | scrollable F1-F12 + Nav keys | pinned Close
+  // Row 0: pinned Esc | scrollable HW (Vol/Bright/Media) + F1-F12 + Nav keys | pinned Close
   const topBar = document.createElement('div');
   topBar.className = 'lk-top';
 
   const escBtn = buildKeyButton({ label: 'Esc', keysym: 0xff1b, code: 'Escape' }, 'fn pinned');
   const fnScroll = document.createElement('div');
   fnScroll.className = 'lk-fn-scroll';
+  if (opts.onSystemAction) {
+    for (const hk of HW_KEYS) {
+      fnScroll.appendChild(buildKeyButton(hk, 'fn hw', true));
+    }
+  }
   for (const fk of FN_KEYS) {
     fnScroll.appendChild(buildKeyButton(fk, 'fn', true));
   }

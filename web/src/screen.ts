@@ -957,6 +957,10 @@ export function createScreenPanel(opts: {
       { label: '^C', action: 'send_key', fallback: 'ctrl_c', danger: true },
       { label: 'Sup+F', action: 'fullscreen' },
       { label: 'Alt+Tab', action: 'cycle_window' },
+      { label: '🔉', action: 'vol_down', repeat: true },
+      { label: '🔊', action: 'vol_up', repeat: true },
+      { label: '🔇', action: 'vol_mute' },
+      { label: '⏯', action: 'media_play_pause' },
     ];
     for (const item of scItems) {
       const b = document.createElement('button');
@@ -1169,6 +1173,9 @@ export function createScreenPanel(opts: {
         if (rfb) {
           rfb.sendKey(keysym, code, down);
         }
+      },
+      onSystemAction: (action) => {
+        void dispatchHypr(action, undefined, true);
       },
       onClose: closeLaptopKbd,
     });

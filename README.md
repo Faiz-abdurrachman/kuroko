@@ -84,15 +84,23 @@ Everything compiles into **one static-asset-embedded Rust binary** (`rust-embed`
 - Toggle **`⌘`** to reveal or hide the shortcut rail:
   - Fast editing & navigation: `⌫` (hold-to-repeat Backspace), `Alt+⌫` (hold-to-repeat word delete), `Clr` (clears current prompt: `Ctrl+E` + `Ctrl+U` in terminal, `Ctrl+A` + `BackSpace` in GUI), `←` `↑` `↓` `→` (hold-to-repeat arrows), `^Z` (Undo), `^⇧Z` (Redo).
   - Window, tab & agent actions: `Sup+Q` (close window), `^W` (close tab), `^T` (new tab), `Sup+⇧` (move active window to workspace `1–10`, `+`, `‹`, `›`), `Sup+T`, `Sup+A`, `Ctrl+Alt`, `ESC`, `^C`, `Sup+F`, `Alt+Tab`.
-- Dedicated **Full Laptop Keyboard (`⌨`)** (hidden by default): expands a compact ANSI laptop keyboard with sticky one-shot modifiers (`Ctrl`, `Shift`, `Alt`, `Super`), `CapsLock`, scrollable `F1–F12` + `Home`/`End`/`PgUp`/`PgDn`/`Ins`/`PrtSc`, full symbols, and an inverted-T arrow cluster wired directly to Wayland's virtual keyboard via `noVNC`.
+- Dedicated **Full Laptop Keyboard (`⌨`)** (hidden by default): ANSI laptop keyboard with dedicated hardware **`🔇 🔉 🔊 ☀− ☀+ ⏯`** controls right next to `Esc`, sticky one-shot modifiers (`Ctrl`, `Shift`, `Alt`, `Super`), `CapsLock`, scrollable `F1–F12` + `Home`/`End`/`PgUp`/`PgDn`/`Ins`/`PrtSc`, full symbols, and an inverted-T arrow cluster.
 - Live Hyprland workspace strip (`‹ 1 2 3 + ›`) synced directly from `hyprctl workspaces -j`.
 
-### 4. Auto-Syncing `tmux` Terminal Tab (`Term`)
+### 4. Zero-Video Wireless `Remote` Tab (Touchpad 1–4F · Big Keyboard · Media · VN)
+- Designed for controlling your laptop from nearby (couch / watching video / desk) without streaming video: automatically stops `wayvnc` (**0% GPU/video overhead, <10 ms latency**) and drives Hyprland natively via `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1` over binary `/ws/remote`.
+- **3 Focus Modes** in 1 tap:
+  - **Full Touchpad**: Adaptive-acceleration 1-finger cursor/tap/drag, 2-finger right-click / smooth 2D finger scroll with inertia / pinch zoom, 3-finger middle-click / workspace swipe / app launcher / fullscreen, and 4-finger live window move (`Super+Drag`) or Play/Pause tap, plus a tactile `Klik Kiri | Klik Kanan` bar.
+  - **Full Big Laptop Keyboard (`⌨`)**: Expands the ANSI keyboard to fill the entire viewport with tall, readable keys in both Portrait and Landscape, keeping a **`🎙 VN`** mic pill and hardware volume/brightness/media keys right at the top.
+  - **Media & System Panel (`🎛`)**: Live Now Playing card (`playerctl`), `⏮ −10s ⏯ +10s ⏭`, interactive **Volume** & **Brightness** sliders (`wpctl` / `brightnessctl`), plus 1-tap `Fullscreen`, `Fake Fullscreen`, `Display Off/On` (`dpms`), and `Lock`.
+- Includes full workspace strip, `⌘` shortcut drawer, `Sup+⇧` move-window picker, and **`🎙 Mic`** PipeWire VN dock.
+
+### 5. Auto-Syncing `tmux` Terminal Tab (`Term`)
 - Full `xterm.js` terminal attached to `tmux` sessions via an async `portable-pty` bridge.
 - Optional Zsh wrapper ([`scripts/zsh-agy-sync.zsh`](scripts/zsh-agy-sync.zsh)) transparently runs interactive `agy` sessions inside bar-free `tmux` sessions so work started on your laptop's `kitty` window is instantly mirrored on your phone—and vice versa.
-- Includes a Web Speech API voice command parser (`web/src/voice.ts`) supporting Indonesian and English commands (e.g., *"geser kanan"*, *"layar 2"*, *"pindah ke screen"*, *"mode landscape"*, *"buka terminal baru"*, *"kirim git status"*).
+- Includes a Web Speech API voice command parser (`web/src/voice.ts`) supporting Indonesian and English commands (e.g., *"buka remote"*, *"geser kanan"*, *"layar 2"*, *"pindah ke screen"*, *"mode landscape"*, *"buka terminal baru"*, *"kirim git status"*).
 
-### 5. Mobile-First Polish (iPhone & Android)
+### 6. Mobile-First Polish (iPhone & Android)
 - **Landscape Lock (`⤢`)**: Uses Fullscreen + `screen.orientation.lock('landscape')` on Android and a CSS `90°` rotated layout fallback (`body.force-landscape`) on iOS Safari, keeping landscape locked even when the keyboard opens.
 - **iOS Safari Keyboard Fixes**: Eliminates stuck `visualViewport.offsetTop` black bars, half-height viewport lockups after keyboard dismissal, auto-zoom on input focus (`font-size: 16px`), and accidental double-tap zooming when tapping `⌫` rapidly (`touch-action: manipulation` + `gesturestart`/`dblclick` guards).
 

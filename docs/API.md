@@ -129,6 +129,31 @@ Binary WebSocket-to-TCP bridge (`TCP_NODELAY`, 128 KB read buffer) forwarding ra
 
 ---
 
+## Zero-Video Remote (Touchpad, Big Keyboard & Media)
+
+### `WS /ws/remote`
+Ultra-low-latency binary WebSocket driving native Wayland virtual devices (`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`) directly in userspace without running `wayvnc`. All held buttons and modifier keys are automatically released on disconnect.
+
+- **Binary Client → Server Frames (little-endian, 1/16 px fixed-point)**:
+  - `0x01` Move: `[0x01, dx: i16, dy: i16]`
+  - `0x02` Button: `[0x02, btn: u8 (1=L, 2=R, 3=M), down: u8]`
+  - `0x03` Smooth 2D Scroll: `[0x03, dx: i16, dy: i16, stop: u8]` (`wl_pointer::AxisSource::Finger`)
+  - `0x04` Pinch Zoom: `[0x04, delta: i16]` (temporary `Ctrl` + scroll axis)
+  - `0x05` Hardware Key: `[0x05, evdev_code: u16, down: u8, wire_mods: u8]`
+  - `0x06` 4-Finger Live Window Drag: `[0x06, phase: u8 (0=start, 1=move, 2=end), dx: i16, dy: i16]` (`Super + Left-Drag`)
+- **Text Client → Server Frames**: `"release"` releases all held keys/buttons.
+
+### `GET /api/remote/status`
+Returns active media metadata (`playerctl`), PipeWire output volume & mute (`wpctl`), laptop backlight percentage (`brightnessctl`), and active Hyprland workspace/window title.
+
+### `POST /api/remote/volume`
+Adjust or set PipeWire output volume (`{ "percent": 0..120 }` | `{ "delta": -25..25 }` | `{ "toggle_mute": true }`).
+
+### `POST /api/remote/brightness`
+Adjust or set laptop backlight brightness (`{ "percent": 2..100 }` | `{ "delta": -25..25 }`).
+
+---
+
 ## PipeWire Virtual Microphone
 
 ### `WS /ws/mic?trigger_agy=1`

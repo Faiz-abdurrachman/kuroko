@@ -4,6 +4,7 @@ mod env_detect;
 mod error;
 mod routes;
 mod state;
+mod wayland_input;
 
 use anyhow::{Context, Result};
 use std::net::SocketAddr;

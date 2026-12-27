@@ -75,7 +75,7 @@ Raw touch-to-click mapping is unusable on a 1366×768 or 1920×1080 desktop view
 
 When using your phone as a wireless touchpad/keyboard next to the laptop, streaming video wastes battery and GPU cycles. Switching to the `Remote` tab calls `POST /api/vnc/stop` (0% GPU/video overhead) and connects to `/ws/remote`:
 
-- **Pure Userspace Wayland Protocols**: A dedicated OS thread binds `zwlr_virtual_pointer_manager_v1` (v2) and `zwp_virtual_keyboard_manager_v1` (v1) via `wayland-client` using [`detect_wayland_env()`](file:///home/faiz/projects/kuroko/src/env_detect.rs) (which probes live Unix sockets so Hyprland restarts recover automatically).
+- **Pure Userspace Wayland Protocols**: A dedicated OS thread binds `zwlr_virtual_pointer_manager_v1` (v2) and `zwp_virtual_keyboard_manager_v1` (v1) via `wayland-client` using [`detect_wayland_env()`](../src/env_detect.rs) (which probes live Unix sockets so Hyprland restarts recover automatically).
 - **Zero-Unsafe XKB Keymap**: Embeds a validated US QWERTY + nav/Fn/modifier XKB keymap materialized in an immediately-unlinked tmpfs file under `$XDG_RUNTIME_DIR`.
 - **Precision Multi-Touch**: Emits `AxisSource::Finger` sub-pixel 2D scroll with kinetic inertia, `Ctrl`+axis pinch zoom, 3-finger workspace/launcher/fullscreen swipes, and 4-finger live window drag (`Super + BTN_LEFT`).
 - **Stuck-Key Safety Guard**: Dropping the WebSocket (or tab/visibility hide) automatically releases every held mouse button, keycode, and XKB modifier bit.

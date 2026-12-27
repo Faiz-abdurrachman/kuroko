@@ -1,6 +1,6 @@
 import { showToast } from './api';
 
-export type ActiveTab = 'term' | 'screen';
+export type ActiveTab = 'term' | 'screen' | 'remote';
 
 export type VoiceIntent =
   | { type: 'tab'; tab: ActiveTab }
@@ -83,7 +83,16 @@ function extractWorkspaceNumber(raw: string): string | null {
 export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceIntent {
   const t = rawText.trim().toLowerCase();
 
-  // 1. Switch Kuroko tab (Term <-> Screen)
+  // 1. Switch Kuroko tab (Screen / Term / Remote)
+  if (
+    /(pindah|buka|lihat|ke|mode)\s+(ke\s+)?(remote|remot|touchpad)/.test(t) ||
+    t === 'remote' ||
+    t === 'remot' ||
+    t === 'touchpad'
+  ) {
+    return { type: 'tab', tab: 'remote' };
+  }
+
   if (
     /(pindah|buka|lihat|ke|tampil\w*)\s+(ke\s+)?(screen|layar laptop|layar desktop|desktop)/.test(t) ||
     t === 'screen' ||
@@ -94,7 +103,7 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
 
   if (
     /(pindah|kembali|ke)\s+(ke\s+)?(terminal|term)/.test(t) ||
-    (activeTab === 'screen' && (t === 'terminal' || t === 'term'))
+    (activeTab !== 'term' && (t === 'terminal' || t === 'term'))
   ) {
     return { type: 'tab', tab: 'term' };
   }

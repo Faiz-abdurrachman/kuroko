@@ -1,0 +1,1662 @@
+import { api, showToast, wsUrl } from './api';
+import { CODE_TO_EVDEV, createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
+import { createVirtualMicStreamer } from './mic_stream';
+import { MIC_SVG, STOP_SVG } from './voice';
+
+const KBD_SVG =
+  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>';
+
+const MEDIA_SVG =
+  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>';
+
+const SETTINGS_KEY = 'kuroko_remote_settings';
+
+type RemoteSubMode = 'touchpad' | 'keyboard' | 'media';
+type FourFingerMode = 'move' | 'media_ws';
+
+interface RemoteSettings {
+  sensitivity: number;
+  naturalScroll: boolean;
+  fourFingerMode: FourFingerMode;
+  hideMediaBar: boolean;
+}
+
+interface WorkspaceItem {
+  id: number;
+  name: string;
+  windows: number;
+  last_title: string;
+}
+
+interface HyprStateResponse {
+  active_id: number;
+  active_title: string;
+  workspaces: WorkspaceItem[];
+}
+
+interface HyprActionResponse {
+  ok: boolean;
+  label: string;
+  active_id: number;
+  workspaces: WorkspaceItem[];
+}
+
+interface RemoteStatusResponse {
+  media_title: string;
+  media_artist: string;
+  media_status: string;
+  volume: number;
+  muted: boolean;
+  brightness: number | null;
+  active_ws: number;
+  active_title: string;
+}
+
+export interface RemoteController {
+  mount(container: HTMLElement): void;
+  onActivate(): void;
+  onDeactivate(): void;
+  openSettingsMenu(): void;
+  refreshState(): Promise<void>;
+  updateWorkspaces(activeId: number, workspaces: WorkspaceItem[]): void;
+}
+
+const WIRE_MOD_SHIFT = 1 << 0;
+const WIRE_MOD_CTRL = 1 << 1;
+const WIRE_MOD_ALT = 1 << 2;
+const WIRE_MOD_SUPER = 1 << 3;
+const WIRE_MOD_CAPS = 1 << 4;
+
+function clampI16(v: number): number {
+  const n = Math.round(v);
+  return Math.max(-32767, Math.min(32767, n));
+}
+
+function loadSettings(): RemoteSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<RemoteSettings>;
+      return {
+        sensitivity: typeof p.sensitivity === 'number' ? p.sensitivity : 1.0,
+        naturalScroll: Boolean(p.naturalScroll),
+        fourFingerMode: p.fourFingerMode === 'media_ws' ? 'media_ws' : 'move',
+        hideMediaBar: Boolean(p.hideMediaBar),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    sensitivity: 1.0,
+    naturalScroll: false,
+    fourFingerMode: 'move',
+    hideMediaBar: false,
+  };
+}
+
+function saveSettings(s: RemoteSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function createRemotePanel(opts: {
+  onStatusChange: (connected: boolean) => void;
+  onWorkspaceChange: (activeId: number, workspaces: WorkspaceItem[]) => void;
+  onToggleLandscape: () => void;
+}): RemoteController {
+  let settings = loadSettings();
+  let subMode: RemoteSubMode = 'touchpad';
+  let active = false;
+  let ws: WebSocket | null = null;
+  let reconnectTimer: number | undefined;
+  let statusPollTimer: number | undefined;
+  let pillTimer: number | undefined;
+  let wireMods = 0;
+
+  let activeWs = 1;
+  let workspaces: WorkspaceItem[] = [];
+  let remoteStatus: RemoteStatusResponse = {
+    media_title: '',
+    media_artist: '',
+    media_status: 'Stopped',
+    volume: 50,
+    muted: false,
+    brightness: 70,
+    active_ws: 1,
+    active_title: '',
+  };
+
+  // DOM refs
+  let stripEl: HTMLElement | null = null;
+  let stripTitleEl: HTMLButtonElement | null = null;
+  let stripPlayBtn: HTMLButtonElement | null = null;
+  let padWrapEl: HTMLElement | null = null;
+  let padPillEl: HTMLElement | null = null;
+  let padConnEl: HTMLElement | null = null;
+  let kbdWrapEl: HTMLElement | null = null;
+  let mediaPanelEl: HTMLElement | null = null;
+  let mediaTitleEl: HTMLElement | null = null;
+  let mediaSubEl: HTMLElement | null = null;
+  let mediaPlayBtn: HTMLButtonElement | null = null;
+  let volSliderEl: HTMLInputElement | null = null;
+  let volLabelEl: HTMLElement | null = null;
+  let volMuteBtn: HTMLButtonElement | null = null;
+  let brightRowEl: HTMLElement | null = null;
+  let brightSliderEl: HTMLInputElement | null = null;
+  let brightLabelEl: HTMLElement | null = null;
+  let wsStripEl: HTMLElement | null = null;
+  let dockEl: HTMLElement | null = null;
+  let typeInputEl: HTMLInputElement | null = null;
+  let micBtnDock: HTMLButtonElement | null = null;
+  let micBtnKbd: HTMLButtonElement | null = null;
+  let kbdToggleBtn: HTMLButtonElement | null = null;
+  let mediaToggleBtn: HTMLButtonElement | null = null;
+  let settingsBackdropEl: HTMLElement | null = null;
+  let renderSettingsFn: (() => void) | null = null;
+  let laptopKbd: LaptopKeyboardController | null = null;
+
+  // Scroll inertia state
+  let scrollRaf = 0;
+  let scrollVelX = 0;
+  let scrollVelY = 0;
+  let scrollLastTs = 0;
+
+  function cancelScrollInertia(sendStop = false): void {
+    if (scrollRaf) {
+      window.cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+    scrollVelX = 0;
+    scrollVelY = 0;
+    if (sendStop) sendScroll(0, 0, true);
+  }
+
+  function sendBin(buf: Uint8Array): void {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(buf);
+    }
+  }
+
+  function sendMove(dx: number, dy: number): void {
+    const b = new ArrayBuffer(5);
+    const v = new DataView(b);
+    v.setUint8(0, 0x01);
+    v.setInt16(1, clampI16(dx * 16), true);
+    v.setInt16(3, clampI16(dy * 16), true);
+    sendBin(new Uint8Array(b));
+  }
+
+  function sendButton(btn: 1 | 2 | 3, down: boolean): void {
+    sendBin(new Uint8Array([0x02, btn, down ? 1 : 0]));
+  }
+
+  function sendScroll(dx: number, dy: number, stop = false): void {
+    const b = new ArrayBuffer(6);
+    const v = new DataView(b);
+    v.setUint8(0, 0x03);
+    v.setInt16(1, clampI16(dx * 16), true);
+    v.setInt16(3, clampI16(dy * 16), true);
+    v.setUint8(5, stop ? 1 : 0);
+    sendBin(new Uint8Array(b));
+  }
+
+  function sendPinchZoom(delta: number): void {
+    const b = new ArrayBuffer(3);
+    const v = new DataView(b);
+    v.setUint8(0, 0x04);
+    v.setInt16(1, clampI16(delta * 16), true);
+    sendBin(new Uint8Array(b));
+  }
+
+  function sendRawKey(code: string, down: boolean): void {
+    const evdev = CODE_TO_EVDEV[code];
+    if (!evdev) return;
+
+    if (code === 'ShiftLeft' || code === 'ShiftRight') {
+      wireMods = down ? wireMods | WIRE_MOD_SHIFT : wireMods & ~WIRE_MOD_SHIFT;
+    } else if (code === 'ControlLeft' || code === 'ControlRight') {
+      wireMods = down ? wireMods | WIRE_MOD_CTRL : wireMods & ~WIRE_MOD_CTRL;
+    } else if (code === 'AltLeft' || code === 'AltRight') {
+      wireMods = down ? wireMods | WIRE_MOD_ALT : wireMods & ~WIRE_MOD_ALT;
+    } else if (code === 'MetaLeft' || code === 'MetaRight') {
+      wireMods = down ? wireMods | WIRE_MOD_SUPER : wireMods & ~WIRE_MOD_SUPER;
+    } else if (code === 'CapsLock' && down) {
+      wireMods ^= WIRE_MOD_CAPS;
+    }
+
+    const b = new ArrayBuffer(5);
+    const v = new DataView(b);
+    v.setUint8(0, 0x05);
+    v.setUint16(1, evdev, true);
+    v.setUint8(3, down ? 1 : 0);
+    v.setUint8(4, wireMods);
+    sendBin(new Uint8Array(b));
+  }
+
+  function sendWindowDrag(phase: 0 | 1 | 2, dx = 0, dy = 0): void {
+    const b = new ArrayBuffer(6);
+    const v = new DataView(b);
+    v.setUint8(0, 0x06);
+    v.setUint8(1, phase);
+    v.setInt16(2, clampI16(dx * 16), true);
+    v.setInt16(4, clampI16(dy * 16), true);
+    sendBin(new Uint8Array(b));
+  }
+
+  function sendReleaseAll(): void {
+    wireMods = 0;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send('release');
+    }
+  }
+
+  function flashPill(text: string, sticky = false): void {
+    if (!padPillEl) return;
+    padPillEl.textContent = text;
+    padPillEl.classList.add('show');
+    window.clearTimeout(pillTimer);
+    if (!sticky) {
+      pillTimer = window.setTimeout(() => {
+        padPillEl?.classList.remove('show');
+      }, 950);
+    }
+  }
+
+  function hidePill(): void {
+    window.clearTimeout(pillTimer);
+    padPillEl?.classList.remove('show');
+  }
+
+  function startScrollInertia(vx: number, vy: number): void {
+    cancelScrollInertia(false);
+    if (Math.hypot(vx, vy) < 0.08) {
+      sendScroll(0, 0, true);
+      return;
+    }
+    scrollVelX = vx;
+    scrollVelY = vy;
+    scrollLastTs = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min(32, Math.max(4, now - scrollLastTs));
+      scrollLastTs = now;
+      const decay = Math.pow(0.91, dt / 16);
+      scrollVelX *= decay;
+      scrollVelY *= decay;
+
+      const dx = scrollVelX * dt;
+      const dy = scrollVelY * dt;
+      if (Math.hypot(dx, dy) < 0.25) {
+        scrollRaf = 0;
+        sendScroll(0, 0, true);
+        return;
+      }
+      sendScroll(dx, dy, false);
+      scrollRaf = window.requestAnimationFrame(step);
+    };
+    scrollRaf = window.requestAnimationFrame(step);
+  }
+
+  function connectWs(): void {
+    if (!active) return;
+    window.clearTimeout(reconnectTimer);
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    if (padConnEl) {
+      padConnEl.textContent = 'Menghubungkan touchpad...';
+      padConnEl.classList.remove('hidden');
+    }
+
+    const sock = new WebSocket(wsUrl('/ws/remote'));
+    sock.binaryType = 'arraybuffer';
+    ws = sock;
+
+    sock.addEventListener('open', () => {
+      if (ws !== sock) return;
+      opts.onStatusChange(true);
+      if (padConnEl) padConnEl.classList.add('hidden');
+    });
+
+    sock.addEventListener('message', (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data) as { status?: string; error?: string };
+        if (msg.error) {
+          showToast(msg.error);
+          if (padConnEl) {
+            padConnEl.textContent = msg.error;
+            padConnEl.classList.remove('hidden');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    sock.addEventListener('close', () => {
+      if (ws === sock) {
+        ws = null;
+        wireMods = 0;
+        opts.onStatusChange(false);
+        if (active) {
+          if (padConnEl) {
+            padConnEl.textContent = 'Menghubungkan ulang...';
+            padConnEl.classList.remove('hidden');
+          }
+          reconnectTimer = window.setTimeout(connectWs, 1200);
+        }
+      }
+    });
+
+    sock.addEventListener('error', () => {
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  function disconnectWs(): void {
+    window.clearTimeout(reconnectTimer);
+    cancelScrollInertia(false);
+    sendReleaseAll();
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
+    }
+  }
+
+  const virtualMic = createVirtualMicStreamer();
+
+  function syncMicButtons(recording: boolean): void {
+    if (micBtnDock) {
+      micBtnDock.classList.toggle('recording', recording);
+      micBtnDock.innerHTML = recording ? STOP_SVG : MIC_SVG;
+    }
+    if (micBtnKbd) {
+      micBtnKbd.classList.toggle('recording', recording);
+      micBtnKbd.innerHTML = recording ? `${STOP_SVG}<span>Stop</span>` : `${MIC_SVG}<span>VN</span>`;
+    }
+  }
+
+  function toggleMic(): void {
+    void virtualMic.toggle((recording) => syncMicButtons(recording));
+  }
+
+  function renderWorkspaces(): void {
+    if (!wsStripEl) return;
+    wsStripEl.innerHTML = '';
+
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'ws-pill';
+    prevBtn.textContent = '‹';
+    prevBtn.setAttribute('aria-label', 'Layar kiri');
+    prevBtn.addEventListener('click', () => void dispatchHypr('ws_prev'));
+    wsStripEl.appendChild(prevBtn);
+
+    const ids = new Set<number>([activeWs, ...workspaces.map((w) => w.id)]);
+    const sorted = Array.from(ids).sort((a, b) => a - b);
+
+    for (const id of sorted) {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `ws-pill${id === activeWs ? ' active' : ''}`;
+      pill.textContent = String(id);
+      pill.addEventListener('click', () => void dispatchHypr('ws_goto', String(id)));
+      wsStripEl.appendChild(pill);
+    }
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'ws-pill';
+    addBtn.textContent = '+';
+    addBtn.setAttribute('aria-label', 'Layar baru');
+    addBtn.addEventListener('click', () => void dispatchHypr('ws_empty'));
+    wsStripEl.appendChild(addBtn);
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'ws-pill';
+    nextBtn.textContent = '›';
+    nextBtn.setAttribute('aria-label', 'Layar kanan');
+    nextBtn.addEventListener('click', () => void dispatchHypr('ws_next'));
+    wsStripEl.appendChild(nextBtn);
+  }
+
+  function renderStatusUi(): void {
+    const playing = remoteStatus.media_status === 'Playing';
+    const title =
+      remoteStatus.media_title ||
+      remoteStatus.active_title ||
+      `Workspace ${remoteStatus.active_ws}`;
+
+    if (stripEl) {
+      stripEl.classList.toggle('hidden', subMode !== 'touchpad' || settings.hideMediaBar);
+    }
+    if (stripTitleEl) {
+      stripTitleEl.textContent = title;
+    }
+    if (stripPlayBtn) {
+      stripPlayBtn.textContent = playing ? '⏸' : '▶';
+    }
+    if (mediaTitleEl) {
+      mediaTitleEl.textContent = remoteStatus.media_title || 'Tidak ada media aktif';
+    }
+    if (mediaSubEl) {
+      mediaSubEl.textContent = remoteStatus.media_artist
+        ? `${remoteStatus.media_artist} · ${remoteStatus.media_status}`
+        : remoteStatus.active_title || `Workspace ${remoteStatus.active_ws}`;
+    }
+    if (mediaPlayBtn) {
+      mediaPlayBtn.textContent = playing ? '⏸' : '▶';
+    }
+    if (volSliderEl && document.activeElement !== volSliderEl) {
+      volSliderEl.value = String(Math.min(120, remoteStatus.volume));
+    }
+    if (volLabelEl) {
+      volLabelEl.textContent = remoteStatus.muted ? 'Muted' : `${remoteStatus.volume}%`;
+    }
+    if (volMuteBtn) {
+      volMuteBtn.classList.toggle('active-lock', remoteStatus.muted);
+    }
+    if (brightRowEl) {
+      brightRowEl.classList.toggle('hidden', remoteStatus.brightness === null);
+    }
+    if (remoteStatus.brightness !== null) {
+      if (brightSliderEl && document.activeElement !== brightSliderEl) {
+        brightSliderEl.value = String(remoteStatus.brightness);
+      }
+      if (brightLabelEl) {
+        brightLabelEl.textContent = `${remoteStatus.brightness}%`;
+      }
+    }
+  }
+
+  function setSubMode(next: RemoteSubMode): void {
+    subMode = next;
+    cancelScrollInertia(false);
+    if (next !== 'keyboard') {
+      laptopKbd?.hide();
+    } else {
+      typeInputEl?.blur();
+      laptopKbd?.show();
+    }
+
+    padWrapEl?.classList.toggle('hidden', next !== 'touchpad');
+    kbdWrapEl?.classList.toggle('hidden', next !== 'keyboard');
+    mediaPanelEl?.classList.toggle('hidden', next !== 'media');
+    dockEl?.classList.toggle('hidden', next === 'keyboard');
+    kbdToggleBtn?.classList.toggle('active-lock', next === 'keyboard');
+    mediaToggleBtn?.classList.toggle('active-lock', next === 'media');
+    renderStatusUi();
+
+    if (next === 'media') {
+      void refreshRemoteStatus();
+    }
+  }
+
+  async function refreshWorkspaces(): Promise<void> {
+    try {
+      const st = await api<HyprStateResponse>('/api/hypr/state');
+      activeWs = st.active_id;
+      workspaces = st.workspaces;
+      opts.onWorkspaceChange(activeWs, workspaces);
+      renderWorkspaces();
+    } catch {
+      // ignore transiently
+    }
+  }
+
+  async function refreshRemoteStatus(): Promise<void> {
+    try {
+      const st = await api<RemoteStatusResponse>('/api/remote/status');
+      remoteStatus = st;
+      renderStatusUi();
+    } catch {
+      // ignore transiently
+    }
+  }
+
+  async function dispatchHypr(action: string, arg?: string, notify = false): Promise<void> {
+    try {
+      const res = await api<HyprActionResponse>('/api/hypr/action', {
+        method: 'POST',
+        body: JSON.stringify({ action, arg }),
+      });
+      activeWs = res.active_id;
+      workspaces = res.workspaces;
+      opts.onWorkspaceChange(activeWs, workspaces);
+      renderWorkspaces();
+      if (notify) showToast(res.label);
+      if (
+        action.startsWith('vol_') ||
+        action.startsWith('bright_') ||
+        action.startsWith('media_')
+      ) {
+        window.setTimeout(() => void refreshRemoteStatus(), 180);
+      }
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function sendTextOrEnter(sendBtn?: HTMLButtonElement): Promise<void> {
+    if (!typeInputEl) return;
+    const text = typeInputEl.value.trim();
+    if (!text) {
+      sendRawKey('Enter', true);
+      window.setTimeout(() => sendRawKey('Enter', false), 35);
+      return;
+    }
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      await dispatchHypr('type_text', text);
+      typeInputEl.value = '';
+    } finally {
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  }
+
+  function mapDelta(rawDx: number, rawDy: number): [number, number] {
+    if (document.body.classList.contains('force-landscape')) {
+      return [rawDy, -rawDx];
+    }
+    return [rawDx, rawDy];
+  }
+
+  function mount(container: HTMLElement): void {
+    container.innerHTML = '';
+    container.classList.add('remote-panel');
+
+    // 1. Slim top Media / Window quick strip (shown in touchpad mode unless hidden)
+    stripEl = document.createElement('div');
+    stripEl.className = 'remote-strip';
+
+    stripTitleEl = document.createElement('button');
+    stripTitleEl.type = 'button';
+    stripTitleEl.className = 'remote-strip-title';
+    stripTitleEl.textContent = 'Remote siap';
+    stripTitleEl.title = 'Buka panel Media & Volume';
+    stripTitleEl.addEventListener('click', () => setSubMode('media'));
+
+    const stripActions = document.createElement('div');
+    stripActions.className = 'remote-strip-actions';
+
+    const mkStripBtn = (label: string, title: string, onClick: () => void) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn sm remote-mini-btn';
+      b.textContent = label;
+      b.title = title;
+      b.addEventListener('click', onClick);
+      return b;
+    };
+
+    const back10Btn = mkStripBtn('⏪', 'Mundur 10 detik', () => void dispatchHypr('media_seek_back'));
+    stripPlayBtn = mkStripBtn('▶', 'Play / Pause', () => void dispatchHypr('media_play_pause'));
+    const fwd10Btn = mkStripBtn('⏩', 'Maju 10 detik', () => void dispatchHypr('media_seek_fwd'));
+    const vDownMini = mkStripBtn('🔉', 'Volume turun', () => void dispatchHypr('vol_down'));
+    const vUpMini = mkStripBtn('🔊', 'Volume naik', () => void dispatchHypr('vol_up'));
+
+    stripActions.append(back10Btn, stripPlayBtn, fwd10Btn, vDownMini, vUpMini);
+    stripEl.append(stripTitleEl, stripActions);
+    container.appendChild(stripEl);
+
+    // 2. Full Precision Multi-Touch Trackpad Mode
+    padWrapEl = document.createElement('div');
+    padWrapEl.className = 'remote-pad-wrap';
+
+    const padEl = document.createElement('div');
+    padEl.className = 'remote-pad';
+    padEl.setAttribute('role', 'application');
+    padEl.setAttribute('aria-label', 'Touchpad multi-sentuh 1 sampai 4 jari');
+
+    const padHint = document.createElement('div');
+    padHint.className = 'remote-pad-hint';
+    padHint.textContent = '1F Gerak/Tap · 2F Scroll/Zoom/Klik Kanan · 3F WS · 4F Window/Play';
+
+    padPillEl = document.createElement('div');
+    padPillEl.className = 'remote-pad-pill';
+
+    padConnEl = document.createElement('div');
+    padConnEl.className = 'remote-pad-conn hidden';
+    padConnEl.textContent = 'Menghubungkan touchpad...';
+
+    padEl.append(padHint, padPillEl, padConnEl);
+
+    // Multi-touch 1F / 2F / 3F / 4F gesture engine
+    let peakFingers = 0;
+    let gestureStartTs = 0;
+    let startCenterX = 0;
+    let startCenterY = 0;
+    let lastCenterX = 0;
+    let lastCenterY = 0;
+    let totalTravel = 0;
+    let lastTapTs = 0;
+    let oneDragging = false;
+    let twoMode: 'none' | 'scroll' | 'pinch' = 'none';
+    let lastPinchDist = 0;
+    let startPinchDist = 0;
+    let lastMoveTs = 0;
+    let lastScrollVx = 0;
+    let lastScrollVy = 0;
+    let multiFired = false;
+    let fourDragging = false;
+    let fourVolAccum = 0;
+
+    const getCenter = (touches: TouchList): [number, number] => {
+      let sx = 0;
+      let sy = 0;
+      for (let i = 0; i < touches.length; i++) {
+        sx += touches[i].clientX;
+        sy += touches[i].clientY;
+      }
+      const n = Math.max(1, touches.length);
+      return [sx / n, sy / n];
+    };
+
+    const getDist2 = (touches: TouchList): number => {
+      if (touches.length < 2) return 0;
+      return Math.hypot(
+        touches[0].clientX - touches[1].clientX,
+        touches[0].clientY - touches[1].clientY,
+      );
+    };
+
+    padEl.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        cancelScrollInertia(false);
+        const count = e.touches.length;
+        const now = performance.now();
+
+        if (count > peakFingers) {
+          peakFingers = count;
+        }
+        const [cx, cy] = getCenter(e.touches);
+
+        if (count === 1 && peakFingers === 1) {
+          gestureStartTs = now;
+          startCenterX = cx;
+          startCenterY = cy;
+          lastCenterX = cx;
+          lastCenterY = cy;
+          totalTravel = 0;
+          twoMode = 'none';
+          multiFired = false;
+          fourDragging = false;
+          fourVolAccum = 0;
+
+          if (now - lastTapTs < 270) {
+            oneDragging = true;
+            sendButton(1, true);
+            flashPill('Drag', true);
+          } else {
+            oneDragging = false;
+          }
+        } else {
+          // Upgraded to 2, 3, or 4 fingers: abort 1-finger drag cleanly & reset center anchor
+          if (oneDragging) {
+            oneDragging = false;
+            sendButton(1, false);
+          }
+          startCenterX = cx;
+          startCenterY = cy;
+          lastCenterX = cx;
+          lastCenterY = cy;
+          totalTravel = 0;
+          lastMoveTs = now;
+          if (count === 2) {
+            twoMode = 'none';
+            startPinchDist = getDist2(e.touches);
+            lastPinchDist = startPinchDist;
+            lastScrollVx = 0;
+            lastScrollVy = 0;
+          } else if (count >= 3) {
+            twoMode = 'none';
+            if (count === 3) flashPill('3 Jari', true);
+            if (count >= 4) flashPill('4 Jari', true);
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    padEl.addEventListener(
+      'touchmove',
+      (e) => {
+        e.preventDefault();
+        const count = e.touches.length;
+        const now = performance.now();
+        const dt = Math.max(4, now - lastMoveTs);
+        lastMoveTs = now;
+
+        const [cx, cy] = getCenter(e.touches);
+        const rawDx = cx - lastCenterX;
+        const rawDy = cy - lastCenterY;
+        lastCenterX = cx;
+        lastCenterY = cy;
+
+        const [dx, dy] = mapDelta(rawDx, rawDy);
+        totalTravel += Math.hypot(dx, dy);
+
+        if (peakFingers === 1 && count === 1) {
+          const speed = Math.hypot(dx, dy);
+          const gain = (1.15 + Math.min(2.35, speed * 0.085)) * settings.sensitivity;
+          sendMove(dx * gain, dy * gain);
+          return;
+        }
+
+        if (peakFingers === 2 && count === 2) {
+          const dist = getDist2(e.touches);
+          const pinchDelta = dist - lastPinchDist;
+          lastPinchDist = dist;
+
+          if (twoMode === 'none') {
+            const totalPinch = Math.abs(dist - startPinchDist);
+            const [cdx, cdy] = mapDelta(cx - startCenterX, cy - startCenterY);
+            const totalMid = Math.hypot(cdx, cdy);
+            if (totalPinch > 14 && totalPinch > totalMid * 1.15) {
+              twoMode = 'pinch';
+              flashPill('2F · Zoom', true);
+            } else if (totalMid > 9) {
+              twoMode = 'scroll';
+              flashPill('2F · Scroll', true);
+            }
+          }
+
+          if (twoMode === 'scroll') {
+            // Wayland axis: positive vertical scrolls down.
+            // Standard touchpad (naturalScroll=false): swipe down -> scroll down (+dy)
+            // Natural scroll (naturalScroll=true): swipe up -> scroll down (-dy)
+            const sign = settings.naturalScroll ? -1 : 1;
+            const sdx = dx * 1.45 * sign;
+            const sdy = dy * 1.45 * sign;
+            sendScroll(sdx, sdy, false);
+            lastScrollVx = sdx / dt;
+            lastScrollVy = sdy / dt;
+          } else if (twoMode === 'pinch') {
+            if (Math.abs(pinchDelta) > 0.6) {
+              // Spread fingers (+) -> zoom in (Ctrl + negative vertical scroll)
+              sendPinchZoom(-pinchDelta * 0.45);
+            }
+          }
+          return;
+        }
+
+        if (peakFingers === 3 && count >= 3 && !multiFired) {
+          const [tdx, tdy] = mapDelta(cx - startCenterX, cy - startCenterY);
+          if (Math.hypot(tdx, tdy) >= 38) {
+            multiFired = true;
+            if (Math.abs(tdx) > Math.abs(tdy)) {
+              if (tdx < 0) {
+                flashPill('3F → Layar Kanan');
+                void dispatchHypr('ws_next');
+              } else {
+                flashPill('3F ← Layar Kiri');
+                void dispatchHypr('ws_prev');
+              }
+            } else if (tdy < 0) {
+              flashPill('3F ↑ App Launcher');
+              void dispatchHypr('app_launcher');
+            } else {
+              flashPill('3F ↓ Fullscreen');
+              void dispatchHypr('fullscreen');
+            }
+          }
+          return;
+        }
+
+        if (peakFingers >= 4 && count >= 4) {
+          if (settings.fourFingerMode === 'move') {
+            if (!fourDragging && totalTravel >= 14) {
+              fourDragging = true;
+              multiFired = true;
+              sendWindowDrag(0);
+              flashPill('4F · Geser Window', true);
+            }
+            if (fourDragging) {
+              const gain = 1.6 * settings.sensitivity;
+              sendWindowDrag(1, dx * gain, dy * gain);
+            }
+          } else {
+            const [tdx, tdy] = mapDelta(cx - startCenterX, cy - startCenterY);
+            if (!multiFired && Math.abs(tdx) >= 38 && Math.abs(tdx) > Math.abs(tdy)) {
+              multiFired = true;
+              if (tdx < 0) {
+                flashPill('4F → Pindah Window Kanan');
+                void dispatchHypr('move_ws_next');
+              } else {
+                flashPill('4F ← Pindah Window Kiri');
+                void dispatchHypr('move_ws_prev');
+              }
+            } else if (!multiFired || fourVolAccum !== 0) {
+              if (Math.abs(tdy) > Math.abs(tdx)) {
+                multiFired = true;
+                fourVolAccum += dy;
+                if (fourVolAccum <= -26) {
+                  fourVolAccum = 0;
+                  flashPill('4F ↑ Volume +');
+                  void dispatchHypr('vol_up');
+                } else if (fourVolAccum >= 26) {
+                  fourVolAccum = 0;
+                  flashPill('4F ↓ Volume −');
+                  void dispatchHypr('vol_down');
+                }
+              }
+            }
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    const endTouch = (e: TouchEvent) => {
+      e.preventDefault();
+      if (e.touches.length > 0) {
+        // Still holding some fingers: if 4F live drag was active and fingers dropped < 4, release drag
+        if (fourDragging && e.touches.length < 4) {
+          fourDragging = false;
+          sendWindowDrag(2);
+          hidePill();
+        }
+        const [cx, cy] = getCenter(e.touches);
+        lastCenterX = cx;
+        lastCenterY = cy;
+        return;
+      }
+
+      const elapsed = performance.now() - gestureStartTs;
+
+      if (fourDragging) {
+        fourDragging = false;
+        sendWindowDrag(2);
+        hidePill();
+      } else if (oneDragging) {
+        oneDragging = false;
+        sendButton(1, false);
+        hidePill();
+      } else if (peakFingers === 1 && elapsed < 220 && totalTravel < 10) {
+        sendButton(1, true);
+        window.setTimeout(() => sendButton(1, false), 28);
+        lastTapTs = performance.now();
+      } else if (peakFingers === 2) {
+        if (twoMode === 'scroll') {
+          startScrollInertia(lastScrollVx, lastScrollVy);
+          hidePill();
+        } else if (twoMode === 'pinch') {
+          hidePill();
+        } else if (elapsed < 260 && totalTravel < 14) {
+          sendButton(2, true);
+          window.setTimeout(() => sendButton(2, false), 28);
+          flashPill('Klik Kanan');
+        }
+      } else if (peakFingers === 3) {
+        if (!multiFired && elapsed < 280 && totalTravel < 16) {
+          sendButton(3, true);
+          window.setTimeout(() => sendButton(3, false), 28);
+          flashPill('Middle Click');
+        } else if (!multiFired) {
+          hidePill();
+        }
+      } else if (peakFingers >= 4) {
+        if (!multiFired && elapsed < 300 && totalTravel < 18) {
+          flashPill('4F · Play / Pause');
+          void dispatchHypr('media_play_pause');
+        } else {
+          hidePill();
+        }
+      }
+
+      peakFingers = 0;
+      twoMode = 'none';
+      multiFired = false;
+      fourVolAccum = 0;
+    };
+
+    padEl.addEventListener('touchend', endTouch, { passive: false });
+    padEl.addEventListener('touchcancel', endTouch, { passive: false });
+
+    // Desktop mouse testing support on touchpad surface
+    let mouseDown = false;
+    let mouseX = 0;
+    let mouseY = 0;
+    padEl.addEventListener('mousedown', (e) => {
+      mouseDown = true;
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!mouseDown || !active) return;
+      const dx = (e.clientX - mouseX) * settings.sensitivity;
+      const dy = (e.clientY - mouseY) * settings.sensitivity;
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+      sendMove(dx, dy);
+    });
+    window.addEventListener('mouseup', () => {
+      mouseDown = false;
+    });
+
+    // Dedicated tactile Left / Right click bar at bottom edge of touchpad (1-hand friendly)
+    const clickBar = document.createElement('div');
+    clickBar.className = 'remote-click-bar';
+
+    const buildClickKey = (label: string, btnId: 1 | 2) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'remote-click-btn';
+      b.textContent = label;
+      let held = false;
+      let lastT = 0;
+      const down = (e: Event, isTouch: boolean) => {
+        if (!isTouch && Date.now() - lastT < 450) return;
+        e.preventDefault();
+        if (isTouch) lastT = Date.now();
+        if (held) return;
+        held = true;
+        b.classList.add('pressed');
+        sendButton(btnId, true);
+      };
+      const up = (e: Event) => {
+        if (!held) return;
+        e.preventDefault();
+        held = false;
+        b.classList.remove('pressed');
+        sendButton(btnId, false);
+      };
+      b.addEventListener('touchstart', (e) => down(e, true), { passive: false });
+      b.addEventListener('touchend', up, { passive: false });
+      b.addEventListener('touchcancel', up, { passive: false });
+      b.addEventListener('mousedown', (e) => down(e, false));
+      b.addEventListener('mouseup', up);
+      b.addEventListener('mouseleave', up);
+      return b;
+    };
+
+    clickBar.append(buildClickKey('Klik Kiri', 1), buildClickKey('Klik Kanan', 2));
+    padWrapEl.append(padEl, clickBar);
+    container.appendChild(padWrapEl);
+
+    // 3. Full Big Laptop Keyboard Mode (fills viewport with tall, readable keys)
+    kbdWrapEl = document.createElement('div');
+    kbdWrapEl.className = 'remote-kbd-wrap hidden';
+
+    const kbdHead = document.createElement('div');
+    kbdHead.className = 'remote-kbd-head';
+
+    const backPadBtn = document.createElement('button');
+    backPadBtn.type = 'button';
+    backPadBtn.className = 'btn sm';
+    backPadBtn.textContent = '← Touchpad';
+    backPadBtn.addEventListener('click', () => setSubMode('touchpad'));
+
+    micBtnKbd = document.createElement('button');
+    micBtnKbd.type = 'button';
+    micBtnKbd.className = 'btn sm remote-vn-pill';
+    micBtnKbd.innerHTML = `${MIC_SVG}<span>VN</span>`;
+    micBtnKbd.title = 'Voice Note / Mic langsung ke laptop';
+    micBtnKbd.addEventListener('click', () => toggleMic());
+
+    const kbdMediaBtn = document.createElement('button');
+    kbdMediaBtn.type = 'button';
+    kbdMediaBtn.className = 'btn sm';
+    kbdMediaBtn.textContent = '🎛 Media';
+    kbdMediaBtn.addEventListener('click', () => setSubMode('media'));
+
+    const kbdWideBtn = document.createElement('button');
+    kbdWideBtn.type = 'button';
+    kbdWideBtn.className = 'btn sm';
+    kbdWideBtn.textContent = '⤢ Lebar';
+    kbdWideBtn.title = 'Putar Landscape agar keyboard super lebar';
+    kbdWideBtn.addEventListener('click', () => opts.onToggleLandscape());
+
+    kbdHead.append(backPadBtn, micBtnKbd, kbdMediaBtn, kbdWideBtn);
+
+    // Compact live touchpad strip above Big Keyboard (visible in portrait, auto-hidden in landscape)
+    const miniPad = document.createElement('div');
+    miniPad.className = 'remote-mini-pad';
+    miniPad.textContent = 'Mini Touchpad · Geser kursor / tap klik';
+    let mpX = 0;
+    let mpY = 0;
+    let mpStart = 0;
+    let mpTravel = 0;
+    miniPad.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        const t = e.touches[0];
+        if (!t) return;
+        mpX = t.clientX;
+        mpY = t.clientY;
+        mpStart = performance.now();
+        mpTravel = 0;
+      },
+      { passive: false },
+    );
+    miniPad.addEventListener(
+      'touchmove',
+      (e) => {
+        e.preventDefault();
+        const t = e.touches[0];
+        if (!t) return;
+        const [dx, dy] = mapDelta(t.clientX - mpX, t.clientY - mpY);
+        mpX = t.clientX;
+        mpY = t.clientY;
+        mpTravel += Math.hypot(dx, dy);
+        const gain = (1.15 + Math.min(2.2, Math.hypot(dx, dy) * 0.08)) * settings.sensitivity;
+        sendMove(dx * gain, dy * gain);
+      },
+      { passive: false },
+    );
+    miniPad.addEventListener(
+      'touchend',
+      (e) => {
+        e.preventDefault();
+        if (e.touches.length === 0 && performance.now() - mpStart < 210 && mpTravel < 10) {
+          sendButton(1, true);
+          window.setTimeout(() => sendButton(1, false), 28);
+        }
+      },
+      { passive: false },
+    );
+
+    laptopKbd = createLaptopKeyboard({
+      layout: 'full',
+      sendRawKey: (_keysym, code, down) => sendRawKey(code, down),
+      onSystemAction: (action) => void dispatchHypr(action, undefined, true),
+      onClose: () => setSubMode('touchpad'),
+    });
+
+    kbdWrapEl.append(kbdHead, miniPad, laptopKbd.element);
+    container.appendChild(kbdWrapEl);
+
+    // 4. Big Thumb-Friendly Media, Volume, Brightness & System Panel
+    mediaPanelEl = document.createElement('div');
+    mediaPanelEl.className = 'remote-media-panel hidden';
+
+    const mediaTop = document.createElement('div');
+    mediaTop.className = 'remote-media-top';
+    const mediaBackBtn = document.createElement('button');
+    mediaBackBtn.type = 'button';
+    mediaBackBtn.className = 'btn sm';
+    mediaBackBtn.textContent = '← Touchpad';
+    mediaBackBtn.addEventListener('click', () => setSubMode('touchpad'));
+
+    const mediaKbdBtn = document.createElement('button');
+    mediaKbdBtn.type = 'button';
+    mediaKbdBtn.className = 'btn sm';
+    mediaKbdBtn.textContent = '⌨ Keyboard';
+    mediaKbdBtn.addEventListener('click', () => setSubMode('keyboard'));
+
+    mediaTop.append(mediaBackBtn, mediaKbdBtn);
+
+    const nowCard = document.createElement('div');
+    nowCard.className = 'remote-card';
+    mediaTitleEl = document.createElement('div');
+    mediaTitleEl.className = 'remote-now-title';
+    mediaTitleEl.textContent = 'Tidak ada media aktif';
+    mediaSubEl = document.createElement('div');
+    mediaSubEl.className = 'remote-now-sub';
+    mediaSubEl.textContent = 'Workspace 1';
+
+    const transportRow = document.createElement('div');
+    transportRow.className = 'remote-transport';
+    const mkTr = (label: string, title: string, action: string, primary = false) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `btn remote-tr-btn${primary ? ' primary' : ''}`;
+      b.textContent = label;
+      b.title = title;
+      b.addEventListener('click', () => void dispatchHypr(action));
+      return b;
+    };
+    mediaPlayBtn = mkTr('▶', 'Play / Pause', 'media_play_pause', true);
+    transportRow.append(
+      mkTr('⏮', 'Sebelumnya', 'media_prev'),
+      mkTr('−10s', 'Mundur 10 detik', 'media_seek_back'),
+      mediaPlayBtn,
+      mkTr('+10s', 'Maju 10 detik', 'media_seek_fwd'),
+      mkTr('⏭', 'Berikutnya', 'media_next'),
+    );
+    nowCard.append(mediaTitleEl, mediaSubEl, transportRow);
+
+    // Volume slider card
+    const volCard = document.createElement('div');
+    volCard.className = 'remote-card';
+    const volHead = document.createElement('div');
+    volHead.className = 'remote-slider-head';
+    const volTitle = document.createElement('span');
+    volTitle.textContent = 'Volume';
+    volLabelEl = document.createElement('span');
+    volLabelEl.className = 'mono';
+    volLabelEl.textContent = '50%';
+    volHead.append(volTitle, volLabelEl);
+
+    const volCtrlRow = document.createElement('div');
+    volCtrlRow.className = 'remote-slider-row';
+    volMuteBtn = document.createElement('button');
+    volMuteBtn.type = 'button';
+    volMuteBtn.className = 'btn sm';
+    volMuteBtn.textContent = '🔇';
+    volMuteBtn.title = 'Mute / Unmute';
+    volMuteBtn.addEventListener('click', async () => {
+      const res = await api<{ volume: number; muted: boolean }>('/api/remote/volume', {
+        method: 'POST',
+        body: JSON.stringify({ toggle_mute: true }),
+      }).catch(() => null);
+      if (res) {
+        remoteStatus.volume = res.volume;
+        remoteStatus.muted = res.muted;
+        renderStatusUi();
+      }
+    });
+
+    const volMinus = document.createElement('button');
+    volMinus.type = 'button';
+    volMinus.className = 'btn sm';
+    volMinus.textContent = '−';
+    volMinus.addEventListener('click', () => void dispatchHypr('vol_down'));
+
+    volSliderEl = document.createElement('input');
+    volSliderEl.type = 'range';
+    volSliderEl.min = '0';
+    volSliderEl.max = '120';
+    volSliderEl.step = '2';
+    volSliderEl.value = '50';
+    volSliderEl.className = 'remote-range';
+    let volTimer: number | undefined;
+    volSliderEl.addEventListener('input', () => {
+      const val = Number(volSliderEl!.value);
+      remoteStatus.volume = val;
+      if (volLabelEl) volLabelEl.textContent = `${val}%`;
+      window.clearTimeout(volTimer);
+      volTimer = window.setTimeout(() => {
+        void api<{ volume: number; muted: boolean }>('/api/remote/volume', {
+          method: 'POST',
+          body: JSON.stringify({ percent: val }),
+        }).then((r) => {
+          remoteStatus.volume = r.volume;
+          remoteStatus.muted = r.muted;
+          renderStatusUi();
+        }).catch(() => {});
+      }, 65);
+    });
+
+    const volPlus = document.createElement('button');
+    volPlus.type = 'button';
+    volPlus.className = 'btn sm';
+    volPlus.textContent = '+';
+    volPlus.addEventListener('click', () => void dispatchHypr('vol_up'));
+
+    volCtrlRow.append(volMuteBtn, volMinus, volSliderEl, volPlus);
+    volCard.append(volHead, volCtrlRow);
+
+    // Brightness slider card
+    brightRowEl = document.createElement('div');
+    brightRowEl.className = 'remote-card';
+    const bHead = document.createElement('div');
+    bHead.className = 'remote-slider-head';
+    const bTitle = document.createElement('span');
+    bTitle.textContent = 'Kecerahan Layar';
+    brightLabelEl = document.createElement('span');
+    brightLabelEl.className = 'mono';
+    brightLabelEl.textContent = '70%';
+    bHead.append(bTitle, brightLabelEl);
+
+    const bCtrlRow = document.createElement('div');
+    bCtrlRow.className = 'remote-slider-row';
+    const bMinus = document.createElement('button');
+    bMinus.type = 'button';
+    bMinus.className = 'btn sm';
+    bMinus.textContent = '☀−';
+    bMinus.addEventListener('click', () => void dispatchHypr('bright_down'));
+
+    brightSliderEl = document.createElement('input');
+    brightSliderEl.type = 'range';
+    brightSliderEl.min = '2';
+    brightSliderEl.max = '100';
+    brightSliderEl.step = '2';
+    brightSliderEl.value = '70';
+    brightSliderEl.className = 'remote-range';
+    let brightTimer: number | undefined;
+    brightSliderEl.addEventListener('input', () => {
+      const val = Number(brightSliderEl!.value);
+      remoteStatus.brightness = val;
+      if (brightLabelEl) brightLabelEl.textContent = `${val}%`;
+      window.clearTimeout(brightTimer);
+      brightTimer = window.setTimeout(() => {
+        void api<{ brightness: number }>('/api/remote/brightness', {
+          method: 'POST',
+          body: JSON.stringify({ percent: val }),
+        }).then((r) => {
+          remoteStatus.brightness = r.brightness;
+          renderStatusUi();
+        }).catch(() => {});
+      }, 65);
+    });
+
+    const bPlus = document.createElement('button');
+    bPlus.type = 'button';
+    bPlus.className = 'btn sm';
+    bPlus.textContent = '☀+';
+    bPlus.addEventListener('click', () => void dispatchHypr('bright_up'));
+
+    bCtrlRow.append(bMinus, brightSliderEl, bPlus);
+    brightRowEl.append(bHead, bCtrlRow);
+
+    // Quick Rebahan Action Tiles
+    const quickGrid = document.createElement('div');
+    quickGrid.className = 'remote-quick-grid';
+    const mkTile = (label: string, action: string) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn remote-tile';
+      b.textContent = label;
+      b.addEventListener('click', () => void dispatchHypr(action, undefined, true));
+      return b;
+    };
+    quickGrid.append(
+      mkTile('⛶ Fullscreen', 'fullscreen'),
+      mkTile('◰ Fake Fullscreen', 'fake_fullscreen'),
+      mkTile('⏻ Layar Off/On', 'dpms_toggle'),
+      mkTile('🔒 Lock Laptop', 'lock'),
+    );
+
+    mediaPanelEl.append(mediaTop, nowCard, volCard, brightRowEl, quickGrid);
+    container.appendChild(mediaPanelEl);
+
+    // 5. Collapsible Hyprland Shortcut Drawer + Sup+Shift Move Picker (identical to Screen!)
+    const scBar = document.createElement('div');
+    scBar.className = 'quick-keys hidden';
+
+    const moveBar = document.createElement('div');
+    moveBar.className = 'quick-keys move-keys hidden';
+
+    const renderMoveBar = () => {
+      moveBar.innerHTML = '';
+      const tag = document.createElement('span');
+      tag.className = 'qkey-label';
+      tag.textContent = 'Sup+⇧';
+      moveBar.appendChild(tag);
+
+      const mkMv = (label: string, action: string, arg?: string) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'qkey num';
+        b.textContent = label;
+        b.addEventListener('click', () => void dispatchHypr(action, arg, true));
+        moveBar.appendChild(b);
+      };
+
+      mkMv('‹', 'move_ws_prev');
+      for (let i = 1; i <= 10; i++) {
+        mkMv(String(i), 'move_ws_goto', String(i));
+      }
+      mkMv('+', 'move_ws_empty');
+      mkMv('›', 'move_ws_next');
+
+      const closeMv = document.createElement('button');
+      closeMv.type = 'button';
+      closeMv.className = 'qkey num';
+      closeMv.textContent = '×';
+      closeMv.addEventListener('click', () => {
+        moveBar.classList.add('hidden');
+        scBar.classList.remove('hidden');
+      });
+      moveBar.appendChild(closeMv);
+    };
+
+    const scItems: Array<{
+      label: string;
+      action?: string;
+      code?: string;
+      arg?: string;
+      danger?: boolean;
+      openMove?: boolean;
+    }> = [
+      { label: '⌫', code: 'Backspace' },
+      { label: 'Alt+⌫', action: 'send_key', arg: 'alt_backspace' },
+      { label: 'Clr', action: 'send_key', arg: 'clear_prompt', danger: true },
+      { label: '←', code: 'ArrowLeft' },
+      { label: '↑', code: 'ArrowUp' },
+      { label: '↓', code: 'ArrowDown' },
+      { label: '→', code: 'ArrowRight' },
+      { label: '^Z', action: 'send_key', arg: 'ctrl_z' },
+      { label: '^⇧Z', action: 'send_key', arg: 'ctrl_shift_z' },
+      { label: 'Sup+Q', action: 'close_window', danger: true },
+      { label: '^W', action: 'send_key', arg: 'ctrl_w', danger: true },
+      { label: '^T', action: 'send_key', arg: 'ctrl_t' },
+      { label: 'Sup+⇧', openMove: true },
+      { label: 'Sup+T', action: 'open_terminal' },
+      { label: 'Sup+A', action: 'app_launcher' },
+      { label: 'Ctrl+Alt', action: 'agy_voice' },
+      { label: 'ESC', code: 'Escape' },
+      { label: '^C', action: 'send_key', arg: 'ctrl_c', danger: true },
+      { label: 'Sup+F', action: 'fullscreen' },
+      { label: '◰ WinFS', action: 'fake_fullscreen' },
+      { label: 'Alt+Tab', action: 'cycle_window' },
+      { label: '🔇', action: 'vol_mute' },
+      { label: '🔉', action: 'vol_down' },
+      { label: '🔊', action: 'vol_up' },
+      { label: '☀−', action: 'bright_down' },
+      { label: '☀+', action: 'bright_up' },
+      { label: '⏯', action: 'media_play_pause' },
+      { label: '⏻ Layar', action: 'dpms_toggle' },
+    ];
+
+    for (const item of scItems) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `qkey${item.danger ? ' danger' : ''}`;
+      b.textContent = item.label;
+      b.addEventListener('click', () => {
+        if (item.openMove) {
+          renderMoveBar();
+          scBar.classList.add('hidden');
+          moveBar.classList.remove('hidden');
+          return;
+        }
+        if (item.code) {
+          sendRawKey(item.code, true);
+          window.setTimeout(() => sendRawKey(item.code!, false), 32);
+        } else if (item.action) {
+          void dispatchHypr(item.action, item.arg, true);
+        }
+      });
+      scBar.appendChild(b);
+    }
+
+    container.append(scBar, moveBar);
+
+    // 6. Workspace & Navigation Row (consistent with Screen!)
+    const wsRow = document.createElement('div');
+    wsRow.className = 'screen-ws-row';
+
+    const mkScrollHold = (label: string, dir: -1 | 1) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn sm';
+      b.textContent = label;
+      b.title = dir < 0 ? 'Scroll ke atas' : 'Scroll ke bawah';
+      let timer: number | undefined;
+      const fire = () => sendScroll(0, dir * 32, false);
+      const stop = () => {
+        if (timer !== undefined) {
+          window.clearInterval(timer);
+          timer = undefined;
+          sendScroll(0, 0, true);
+        }
+      };
+      b.addEventListener(
+        'touchstart',
+        (e) => {
+          e.preventDefault();
+          fire();
+          timer = window.setInterval(fire, 65);
+        },
+        { passive: false },
+      );
+      b.addEventListener('touchend', stop);
+      b.addEventListener('touchcancel', stop);
+      b.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        fire();
+        timer = window.setInterval(fire, 65);
+      });
+      b.addEventListener('mouseup', stop);
+      b.addEventListener('mouseleave', stop);
+      return b;
+    };
+
+    wsStripEl = document.createElement('div');
+    wsStripEl.className = 'ws-strip';
+
+    mediaToggleBtn = document.createElement('button');
+    mediaToggleBtn.type = 'button';
+    mediaToggleBtn.className = 'btn sm';
+    mediaToggleBtn.innerHTML = MEDIA_SVG;
+    mediaToggleBtn.title = 'Panel Media, Volume & Kecerahan';
+    mediaToggleBtn.addEventListener('click', () => {
+      setSubMode(subMode === 'media' ? 'touchpad' : 'media');
+    });
+
+    kbdToggleBtn = document.createElement('button');
+    kbdToggleBtn.type = 'button';
+    kbdToggleBtn.className = 'btn sm';
+    kbdToggleBtn.innerHTML = KBD_SVG;
+    kbdToggleBtn.title = 'Full Laptop Keyboard Besar';
+    kbdToggleBtn.addEventListener('click', () => {
+      setSubMode(subMode === 'keyboard' ? 'touchpad' : 'keyboard');
+    });
+
+    const scToggleBtn = document.createElement('button');
+    scToggleBtn.type = 'button';
+    scToggleBtn.className = 'btn sm';
+    scToggleBtn.textContent = '⌘';
+    scToggleBtn.title = 'Shortcut Hyprland';
+    scToggleBtn.addEventListener('click', () => {
+      if (!moveBar.classList.contains('hidden')) {
+        moveBar.classList.add('hidden');
+      } else {
+        scBar.classList.toggle('hidden');
+      }
+    });
+
+    wsRow.append(
+      mkScrollHold('▲', -1),
+      mkScrollHold('▼', 1),
+      wsStripEl,
+      mediaToggleBtn,
+      kbdToggleBtn,
+      scToggleBtn,
+    );
+    container.appendChild(wsRow);
+
+    // 7. Bottom Dock: VN Mic + Fast Native Keyboard Input + Real Enter
+    dockEl = document.createElement('div');
+    dockEl.className = 'screen-dock';
+
+    micBtnDock = document.createElement('button');
+    micBtnDock.type = 'button';
+    micBtnDock.className = 'mic-btn';
+    micBtnDock.innerHTML = MIC_SVG;
+    micBtnDock.title = 'VN / Mic HP langsung ke laptop';
+    micBtnDock.addEventListener('click', () => toggleMic());
+
+    typeInputEl = document.createElement('input');
+    typeInputEl.type = 'text';
+    typeInputEl.className = 'prompt-input';
+    typeInputEl.placeholder = 'Ketik cepat / tekan mic VN...';
+    typeInputEl.autocomplete = 'off';
+    typeInputEl.setAttribute('enterkeyhint', 'send');
+
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'btn primary';
+    sendBtn.style.minWidth = '44px';
+    sendBtn.textContent = '↵';
+    sendBtn.title = 'Kirim teks / Enter';
+
+    typeInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void sendTextOrEnter(sendBtn);
+      }
+    });
+    sendBtn.addEventListener('click', () => void sendTextOrEnter(sendBtn));
+
+    dockEl.append(micBtnDock, typeInputEl, sendBtn);
+    container.appendChild(dockEl);
+
+    // 8. Remote Settings & Gesture Guide Popover (triggered by ⚙ Remote in topbar)
+    settingsBackdropEl = document.createElement('div');
+    settingsBackdropEl.className = 'popover-backdrop hidden';
+    settingsBackdropEl.addEventListener('click', (e) => {
+      if (e.target === settingsBackdropEl) {
+        settingsBackdropEl?.classList.add('hidden');
+      }
+    });
+
+    const menuEl = document.createElement('div');
+    menuEl.className = 'popover-menu';
+    settingsBackdropEl.appendChild(menuEl);
+    container.appendChild(settingsBackdropEl);
+
+    const renderSettings = () => {
+      menuEl.innerHTML = '';
+
+      const sensLabel = document.createElement('div');
+      sensLabel.className = 'popover-label';
+      sensLabel.textContent = 'Sensitivitas Touchpad';
+
+      const sensRow = document.createElement('div');
+      sensRow.className = 'popover-presets cols-4';
+      for (const val of [0.7, 1.0, 1.4, 1.8]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `popover-item${Math.abs(settings.sensitivity - val) < 0.05 ? ' active' : ''}`;
+        b.textContent = `${val}×`;
+        b.addEventListener('click', () => {
+          settings.sensitivity = val;
+          saveSettings(settings);
+          renderSettings();
+          showToast(`Sensitivitas ${val}×`);
+        });
+        sensRow.appendChild(b);
+      }
+      menuEl.append(sensLabel, sensRow);
+
+      const optLabel = document.createElement('div');
+      optLabel.className = 'popover-label';
+      optLabel.textContent = 'Opsi Touchpad';
+
+      const optList = document.createElement('div');
+      optList.className = 'popover-list';
+
+      const natBtn = document.createElement('button');
+      natBtn.type = 'button';
+      natBtn.className = `popover-item${settings.naturalScroll ? ' active' : ''}`;
+      natBtn.textContent = settings.naturalScroll
+        ? '✓ Natural Scroll (Arah HP)'
+        : 'Scroll Standar (Laptop)';
+      natBtn.addEventListener('click', () => {
+        settings.naturalScroll = !settings.naturalScroll;
+        saveSettings(settings);
+        renderSettings();
+      });
+
+      const fourBtn = document.createElement('button');
+      fourBtn.type = 'button';
+      fourBtn.className = 'popover-item';
+      fourBtn.textContent =
+        settings.fourFingerMode === 'move'
+          ? '4 Jari: Geser Window Live'
+          : '4 Jari: Pindah WS + Volume';
+      fourBtn.addEventListener('click', () => {
+        settings.fourFingerMode = settings.fourFingerMode === 'move' ? 'media_ws' : 'move';
+        saveSettings(settings);
+        renderSettings();
+        showToast(
+          settings.fourFingerMode === 'move'
+            ? '4 Jari → Geser Window Live'
+            : '4 Jari → Pindah WS & Volume',
+        );
+      });
+
+      const fullPadBtn = document.createElement('button');
+      fullPadBtn.type = 'button';
+      fullPadBtn.className = `popover-item${settings.hideMediaBar ? ' active' : ''}`;
+      fullPadBtn.textContent = settings.hideMediaBar
+        ? '✓ Full Touchpad (Bar Atas Sembunyi)'
+        : 'Tampilkan Bar Media Atas';
+      fullPadBtn.addEventListener('click', () => {
+        settings.hideMediaBar = !settings.hideMediaBar;
+        saveSettings(settings);
+        renderSettings();
+        renderStatusUi();
+      });
+
+      optList.append(natBtn, fourBtn, fullPadBtn);
+      menuEl.append(optLabel, optList);
+
+      const guideLabel = document.createElement('div');
+      guideLabel.className = 'popover-label';
+      guideLabel.textContent = 'Panduan Gestur';
+
+      const guideBox = document.createElement('div');
+      guideBox.className = 'popover-meta remote-guide';
+      guideBox.innerHTML =
+        '1F: Gerak · Tap Klik · 2×Tap Drag<br>' +
+        '2F: Tap Kanan · Scroll 2D · Cubit Zoom<br>' +
+        '3F: Tap Tengah · ◄► WS · ▲ App · ▼ FS<br>' +
+        '4F: Tap Play/Pause · Geser Window';
+      menuEl.append(guideLabel, guideBox);
+    };
+    renderSettingsFn = renderSettings;
+
+    renderSettings();
+    renderWorkspaces();
+    renderStatusUi();
+    setSubMode('touchpad');
+
+    window.addEventListener('blur', () => {
+      if (active) sendReleaseAll();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (active && document.visibilityState === 'hidden') {
+        sendReleaseAll();
+      }
+    });
+  }
+
+  return {
+    mount,
+    onActivate() {
+      active = true;
+      // Stop wayvnc completely so Remote mode runs with 0% GPU/video overhead
+      void api('/api/vnc/stop', { method: 'POST' }).catch(() => {});
+      connectWs();
+      void refreshWorkspaces();
+      void refreshRemoteStatus();
+      window.clearInterval(statusPollTimer);
+      statusPollTimer = window.setInterval(() => {
+        if (active) void refreshRemoteStatus();
+      }, 4500);
+    },
+    onDeactivate() {
+      active = false;
+      window.clearInterval(statusPollTimer);
+      virtualMic.stop();
+      laptopKbd?.resetModifiers();
+      settingsBackdropEl?.classList.add('hidden');
+      disconnectWs();
+    },
+    openSettingsMenu() {
+      if (!settingsBackdropEl) return;
+      renderSettingsFn?.();
+      settingsBackdropEl.classList.toggle('hidden');
+    },
+    async refreshState() {
+      await Promise.all([refreshWorkspaces(), refreshRemoteStatus()]);
+    },
+    updateWorkspaces(activeId, list) {
+      activeWs = activeId;
+      workspaces = list;
+      renderWorkspaces();
+    },
+  };
+}

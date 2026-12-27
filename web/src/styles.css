@@ -238,7 +238,7 @@ body.kbd-open .mic-btn {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -269,15 +269,16 @@ body.kbd-open .mic-btn {
 
 .tab-btn {
   min-height: 32px;
-  padding: 0 13px;
+  padding: 0 9px;
   border: none;
   border-radius: 7px;
   background: transparent;
   color: var(--text-muted);
   font-family: var(--sans);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .tab-btn.active {
@@ -1238,3 +1239,449 @@ body.force-landscape .vnc-canvas-host canvas {
   height: 100% !important;
   object-fit: contain !important;
 }
+
+/* Hardware keys in laptop keyboard top strip */
+.lk-key.fn.hw {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border-strong);
+  min-width: 36px;
+}
+
+.screen-dock.hidden {
+  display: none;
+}
+
+/* Full Big Laptop Keyboard mode (fills viewport in Remote tab) */
+.laptop-kbd.full-mode {
+  flex: 0 0 auto;
+  min-height: 0;
+  border-top: none;
+  gap: 6px;
+  padding: 6px calc(6px + var(--safe-right)) 8px calc(6px + var(--safe-left));
+}
+
+.laptop-kbd.full-mode .lk-row {
+  height: 66px;
+  gap: 3px;
+}
+
+.laptop-kbd.full-mode .lk-key {
+  height: 100%;
+  min-height: 44px;
+  font-size: 14px;
+  border-radius: 8px;
+}
+
+.laptop-kbd.full-mode .lk-key.fn {
+  height: 38px;
+  min-height: 38px;
+  min-width: 40px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.laptop-kbd.full-mode .lk-key.mod {
+  font-size: 11px;
+}
+
+.remote-mini-pad {
+  flex: 1;
+  min-height: 64px;
+  margin: 6px calc(8px + var(--safe-right)) 2px calc(8px + var(--safe-left));
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background:
+    radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.04) 1px, transparent 0) 0 0 / 20px 20px,
+    var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .remote-mini-pad {
+    display: none;
+  }
+  .laptop-kbd.full-mode {
+    flex: 1;
+  }
+  .laptop-kbd.full-mode .lk-row {
+    flex: 1;
+    height: auto;
+    min-height: 30px;
+  }
+}
+
+body.force-landscape .remote-mini-pad {
+  display: none;
+}
+body.force-landscape .laptop-kbd.full-mode {
+  flex: 1;
+}
+body.force-landscape .laptop-kbd.full-mode .lk-row {
+  flex: 1;
+  height: auto;
+  min-height: 30px;
+}
+
+/* Remote Tab: Zero-Video Touchpad, Big Keyboard & Media Panel */
+.remote-panel {
+  background: var(--bg);
+}
+
+.remote-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px calc(8px + var(--safe-right)) 5px calc(8px + var(--safe-left));
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.remote-strip.hidden {
+  display: none;
+}
+
+.remote-strip-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 2px;
+  cursor: pointer;
+}
+
+.remote-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.remote-mini-btn {
+  min-width: 30px !important;
+  min-height: 30px !important;
+  padding: 0 6px !important;
+  font-size: 12px !important;
+}
+
+.remote-pad-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px calc(8px + var(--safe-right)) 6px calc(8px + var(--safe-left));
+  gap: 6px;
+}
+
+.remote-pad-wrap.hidden {
+  display: none;
+}
+
+.remote-pad {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background:
+    radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.045) 1px, transparent 0) 0 0 / 22px 22px,
+    var(--surface);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.remote-pad-hint {
+  position: absolute;
+  bottom: 10px;
+  left: 12px;
+  right: 12px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.45;
+  pointer-events: none;
+  font-family: var(--mono);
+}
+
+.remote-pad-pill {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-4px);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(20, 23, 29, 0.92);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.remote-pad-pill.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.remote-pad-conn {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(11, 13, 16, 0.78);
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 0 20px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.remote-pad-conn.hidden {
+  display: none;
+}
+
+.remote-click-bar {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.remote-click-btn {
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.remote-click-btn.pressed,
+.remote-click-btn:active {
+  background: var(--surface-3);
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
+/* Big Keyboard Wrapper inside Remote */
+.remote-kbd-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.remote-kbd-wrap.hidden {
+  display: none;
+}
+
+.remote-kbd-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px calc(8px + var(--safe-right)) 5px calc(8px + var(--safe-left));
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.remote-vn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.remote-vn-pill svg {
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+}
+
+.remote-vn-pill.recording {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+
+/* Media / Volume / Brightness Panel */
+.remote-media-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px calc(10px + var(--safe-right)) 10px calc(10px + var(--safe-left));
+}
+
+.remote-media-panel.hidden {
+  display: none;
+}
+
+.remote-media-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.remote-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.remote-card.hidden {
+  display: none;
+}
+
+.remote-now-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-now-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: -6px;
+}
+
+.remote-transport {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+.remote-tr-btn {
+  min-height: 44px;
+  padding: 0 4px;
+  font-size: 13.5px;
+}
+
+.remote-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.remote-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-range {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  accent-color: var(--text);
+  cursor: pointer;
+}
+
+.remote-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.remote-tile {
+  min-height: 46px;
+  font-size: 13px;
+}
+
+.remote-guide {
+  text-align: left;
+  line-height: 1.55;
+  padding: 7px 9px;
+}
+
+/* Keep Big Keyboard tall & comfortable in landscape + force-landscape */
+@media (orientation: landscape) and (max-height: 520px) {
+  .laptop-kbd.full-mode {
+    gap: 3.5px;
+    padding: 4px calc(10px + var(--safe-right)) 4px calc(10px + var(--safe-left));
+  }
+  .laptop-kbd.full-mode .lk-key {
+    height: 100%;
+    min-height: 30px;
+    font-size: 13px;
+  }
+  .laptop-kbd.full-mode .lk-key.fn {
+    height: 28px;
+    min-height: 28px;
+    font-size: 11px;
+  }
+  .remote-click-btn {
+    min-height: 34px;
+  }
+}
+
+body.force-landscape .laptop-kbd.full-mode {
+  gap: 3.5px;
+  padding: 4px calc(10px + var(--safe-bottom)) 4px calc(10px + var(--safe-top));
+}
+body.force-landscape .laptop-kbd.full-mode .lk-key {
+  height: 100%;
+  min-height: 30px;
+  font-size: 13px;
+}
+body.force-landscape .laptop-kbd.full-mode .lk-key.fn {
+  height: 28px;
+  min-height: 28px;
+  font-size: 11px;
+}
+body.force-landscape .remote-click-btn {
+  min-height: 34px;
+}
+

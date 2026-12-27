@@ -1,7 +1,8 @@
 import './styles.css';
 import { api, HttpError, showToast } from './api';
-import { createTerminalPanel, TerminalController } from './terminal';
+import { createRemotePanel, RemoteController } from './remote';
 import { createScreenPanel, ScreenController } from './screen';
+import { createTerminalPanel, TerminalController } from './terminal';
 import { ActiveTab, createVoiceListener, parseVoiceCommand } from './voice';
 
 interface MeResponse {
@@ -214,6 +215,7 @@ function renderShell(): void {
   let dualActive = false;
   let termCtrl: TerminalController | null = null;
   let screenCtrl: ScreenController | null = null;
+  let remoteCtrl: RemoteController | null = null;
   const voice = createVoiceListener();
 
   const REFRESH_SVG =
@@ -227,6 +229,7 @@ function renderShell(): void {
           <div class="tab-switch" role="tablist">
             <button type="button" class="tab-btn active" data-tab="screen">Screen</button>
             <button type="button" class="tab-btn" data-tab="term">Term</button>
+            <button type="button" class="tab-btn" data-tab="remote">Remote</button>
           </div>
         </div>
         <div class="topbar-right">
@@ -238,6 +241,7 @@ function renderShell(): void {
       <main class="workspace">
         <section class="panel active" id="panel-screen"></section>
         <section class="panel" id="panel-term"></section>
+        <section class="panel" id="panel-remote"></section>
       </main>
     </div>
   `;
@@ -253,10 +257,17 @@ function renderShell(): void {
     if (isDual !== undefined) dualActive = isDual;
     if (activeTab === 'term') {
       contextBtn.textContent = `${termCtrl?.getCurrentSession() || 'vibe'} ▾`;
+      contextBtn.title = 'Pilih sesi tmux';
+      contextBtn.classList.remove('dual-pill');
+      contextBtn.disabled = false;
+    } else if (activeTab === 'remote') {
+      contextBtn.textContent = '⚙';
+      contextBtn.title = 'Pengaturan Touchpad & Gestur';
       contextBtn.classList.remove('dual-pill');
       contextBtn.disabled = false;
     } else {
       contextBtn.textContent = dualActive ? `Dual · ${activeWsId} ▾` : `WS ${activeWsId} ▾`;
+      contextBtn.title = 'Mode layar Mirror / Dual & Kualitas Stream';
       contextBtn.classList.toggle('dual-pill', dualActive);
       contextBtn.disabled = false;
     }
@@ -265,6 +276,7 @@ function renderShell(): void {
   function switchTab(next: ActiveTab): void {
     if (next === activeTab) return;
     if (activeTab === 'screen') screenCtrl?.onDeactivate();
+    if (activeTab === 'remote') remoteCtrl?.onDeactivate();
 
     document.getElementById(`panel-${activeTab}`)?.classList.remove('active');
     document.getElementById(`panel-${next}`)?.classList.add('active');
@@ -274,6 +286,7 @@ function renderShell(): void {
     updateContextButton();
     if (next === 'term') termCtrl?.onActivate();
     if (next === 'screen') screenCtrl?.onActivate();
+    if (next === 'remote') remoteCtrl?.onActivate();
   }
 
   async function handleVoiceTranscript(text: string): Promise<void> {
@@ -282,7 +295,9 @@ function renderShell(): void {
     switch (intent.type) {
       case 'tab':
         switchTab(intent.tab);
-        showToast(intent.tab === 'screen' ? '→ Screen' : '→ Terminal');
+        showToast(
+          intent.tab === 'screen' ? '→ Screen' : intent.tab === 'remote' ? '→ Remote' : '→ Terminal',
+        );
         return;
 
       case 'landscape':
@@ -316,6 +331,7 @@ function renderShell(): void {
             res.dual_active,
             res.laptop_ws_id,
           );
+          remoteCtrl?.updateWorkspaces(res.active_id, res.workspaces);
           showToast(res.label);
         } catch (e) {
           showToast(`"${text}" — ${(e as Error).message}`);
@@ -341,6 +357,22 @@ function renderShell(): void {
   });
   termCtrl.mount(document.getElementById('panel-term')!);
 
+  remoteCtrl = createRemotePanel({
+    onStatusChange: (connected) => {
+      if (activeTab === 'remote') {
+        dotEl.className = `status-dot ${connected ? 'online' : 'offline'}`;
+      }
+    },
+    onWorkspaceChange: (wsId, list) => {
+      activeWsId = wsId;
+      screenCtrl?.updateWorkspaces(wsId, list);
+    },
+    onToggleLandscape: () => {
+      void setLandscapeLock(!lockedLandscape, rotateBtn, () => termCtrl?.fit());
+    },
+  });
+  remoteCtrl.mount(document.getElementById('panel-remote')!);
+
   // Immediately connect Screen on launch since Screen is primary
   screenCtrl.onActivate();
 
@@ -354,6 +386,7 @@ function renderShell(): void {
 
   contextBtn.addEventListener('click', () => {
     if (activeTab === 'term') termCtrl?.openMenu();
+    else if (activeTab === 'remote') remoteCtrl?.openSettingsMenu();
     else screenCtrl?.openDisplayMenu();
   });
 

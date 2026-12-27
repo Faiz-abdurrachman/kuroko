@@ -21,10 +21,13 @@ use crate::{
     env_detect::detect_wayland_env,
     error::AppError,
     routes::hypr::{
-        find_virtual_monitor, pick_initial_phone_workspace, pick_primary_monitor, read_monitors,
+        clamp_floating_windows, find_virtual_monitor, pick_initial_phone_workspace,
+        pick_primary_monitor, read_monitors, read_no_warps, rescue_and_remove_virtual_output,
         run_hyprctl, switch_phone_workspace,
     },
-    state::{AppState, DisplayMode, DisplayPreset, StreamQuality, VIRTUAL_OUTPUT_NAME},
+    state::{
+        AppState, DisplayMode, DisplayPreset, StreamQuality, VIRTUAL_OUTPUT_NAME, VIRTUAL_OUTPUT_X,
+    },
 };
 
 #[derive(Debug, Serialize)]
@@ -39,6 +42,7 @@ pub struct VncStatus {
     pub output: Option<String>,
     pub width: u32,
     pub height: u32,
+    pub exited_dual: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,7 +87,8 @@ async fn stop_wayvnc_process(state: &AppState) {
     }
 }
 
-/// Ensure the headless `kuroko-phone` output exists, matches `preset`, and has a non-conflicting workspace.
+/// Ensure the headless `kuroko-phone` output exists off-edge at `VIRTUAL_OUTPUT_X`, matches `preset`,
+/// keeps laptop focus/cursor untouched, and has a non-conflicting workspace with rendered content.
 async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppError> {
     let monitors = read_monitors().await;
     let primary = pick_primary_monitor(&monitors).cloned();
@@ -91,18 +96,23 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
         .as_ref()
         .map(|m| (m.width, m.height, m.active_ws))
         .unwrap_or((1366, 768, 1));
+    let primary_name = primary
+        .as_ref()
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "eDP-1".to_owned());
 
     let (w, h) = preset_dimensions(preset, primary_w, primary_h);
     let existed = find_virtual_monitor(&monitors).is_some();
+    let orig_no_warps = read_no_warps().await;
 
     if !existed {
         run_hyprctl(&["output", "create", "headless", VIRTUAL_OUTPUT_NAME]).await?;
         tokio::time::sleep(Duration::from_millis(160)).await;
     }
 
-    let spec = format!("{VIRTUAL_OUTPUT_NAME},{w}x{h}@60,{primary_w}x0,1");
+    let spec = format!("{VIRTUAL_OUTPUT_NAME},{w}x{h}@60,{VIRTUAL_OUTPUT_X}x0,1");
     run_hyprctl(&["keyword", "monitor", &spec]).await?;
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
 
     let refreshed = read_monitors().await;
     let vmon_ws = find_virtual_monitor(&refreshed)
@@ -114,7 +124,7 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
         let _ = switch_phone_workspace(chosen_ws).await;
     }
 
-    // Safety guard: ensure primary laptop monitor stayed on its original workspace
+    // Safety guard: keep primary laptop monitor on its original workspace & focused without cursor warp
     if let Some(pm) = &primary
         && primary_ws > 0
     {
@@ -122,32 +132,26 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
         if let Some(cur_pm) = after.iter().find(|m| m.name == pm.name)
             && cur_pm.active_ws != primary_ws
         {
-            let restore_arg = format!("{primary_ws} {}", pm.name);
-            let _ = run_hyprctl(&["dispatch", "moveworkspacetomonitor", &restore_arg]).await;
-            let _ = run_hyprctl(&["dispatch", "focusmonitor", &pm.name]).await;
-            let _ = run_hyprctl(&["dispatch", "workspace", &primary_ws.to_string()]).await;
-            let _ = run_hyprctl(&["dispatch", "focusmonitor", VIRTUAL_OUTPUT_NAME]).await;
+            let restore_nw = if orig_no_warps { "true" } else { "false" };
+            let batch = format!(
+                "keyword cursor:no_warps true ; dispatch moveworkspacetomonitor {primary_ws} {} ; dispatch focusmonitor {} ; dispatch workspace {primary_ws} ; keyword cursor:no_warps {restore_nw}",
+                pm.name, pm.name
+            );
+            let _ = run_hyprctl(&["--batch", &batch]).await;
         }
+    } else {
+        let _ = run_hyprctl(&["dispatch", "focusmonitor", &primary_name]).await;
     }
+
+    clamp_floating_windows().await;
+    // Allow Hyprland + waybar to commit at least one complete frame before wayvnc --gpu captures
+    tokio::time::sleep(Duration::from_millis(280)).await;
 
     Ok((w, h))
 }
 
-async fn remove_virtual_output() {
-    let monitors = read_monitors().await;
-    if find_virtual_monitor(&monitors).is_none() {
-        return;
-    }
-    let primary = pick_primary_monitor(&monitors).cloned();
-    let _ = run_hyprctl(&["output", "remove", VIRTUAL_OUTPUT_NAME]).await;
-    tokio::time::sleep(Duration::from_millis(180)).await;
-
-    if let Some(pm) = primary
-        && pm.active_ws > 0
-    {
-        let _ = run_hyprctl(&["dispatch", "focusmonitor", &pm.name]).await;
-        let _ = run_hyprctl(&["dispatch", "workspace", &pm.active_ws.to_string()]).await;
-    }
+async fn remove_virtual_output() -> bool {
+    rescue_and_remove_virtual_output().await
 }
 
 async fn spawn_wayvnc_once(
@@ -228,13 +232,20 @@ async fn spawn_wayvnc_once(
     ))
 }
 
+fn should_use_gpu_for_output(quality: StreamQuality, target_output: Option<&str>) -> bool {
+    // wayvnc --gpu v0.10.2 + AMD VA-API can lock onto an uninitialized 0x606060 DMA-BUF frame
+    // on newly created 1280x720 headless outputs; CPU capture delivers crisp pixels on frame 0
+    // and avoids competing with hardware video decode on the laptop monitor.
+    quality.use_gpu() && target_output != Some(VIRTUAL_OUTPUT_NAME)
+}
+
 async fn spawn_wayvnc_for_output(
     state: &AppState,
     target_output: Option<&str>,
     quality: StreamQuality,
 ) -> Result<(), AppError> {
     let max_fps = quality.max_fps();
-    if quality.use_gpu() {
+    if should_use_gpu_for_output(quality, target_output) {
         match spawn_wayvnc_once(state, target_output, max_fps, true).await {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -246,7 +257,7 @@ async fn spawn_wayvnc_for_output(
     spawn_wayvnc_once(state, target_output, max_fps, false).await
 }
 
-async fn current_vnc_status(state: &AppState) -> VncStatus {
+async fn current_vnc_status(state: &AppState, exited_dual: bool) -> VncStatus {
     let port = state.config.vnc_port;
     let running = is_vnc_port_open(port).await;
     let mode = *state.display_mode.read().await;
@@ -275,44 +286,56 @@ async fn current_vnc_status(state: &AppState) -> VncStatus {
         output,
         width,
         height,
+        exited_dual,
     }
 }
 
 pub async fn vnc_status(State(state): State<Arc<AppState>>) -> Json<VncStatus> {
-    Json(current_vnc_status(&state).await)
+    Json(current_vnc_status(&state, false).await)
 }
 
 pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
+    let _op = state.vnc_op_lock.lock().await;
     let mode = *state.display_mode.read().await;
     let preset = *state.display_preset.read().await;
     let quality = *state.stream_quality.read().await;
     let monitors_before = read_monitors().await;
-    let virtual_missing = find_virtual_monitor(&monitors_before).is_none();
+    let virtual_exists = find_virtual_monitor(&monitors_before).is_some();
 
+    let mut exited_dual = false;
     let target_output: Option<String> = match mode {
         DisplayMode::Dual => {
             ensure_virtual_output(preset).await?;
             Some(VIRTUAL_OUTPUT_NAME.to_owned())
         }
-        DisplayMode::Mirror => pick_primary_monitor(&monitors_before).map(|m| m.name.clone()),
+        DisplayMode::Mirror => {
+            // Reconcile any ghost virtual monitor left behind after a crash/restart
+            if virtual_exists {
+                exited_dual = remove_virtual_output().await;
+            }
+            let refreshed = read_monitors().await;
+            pick_primary_monitor(&refreshed).map(|m| m.name.clone())
+        }
     };
 
     let needs_spawn = !is_vnc_port_open(state.config.vnc_port).await
-        || (mode == DisplayMode::Dual && virtual_missing);
+        || (mode == DisplayMode::Dual && !virtual_exists)
+        || exited_dual;
     if needs_spawn {
-        if mode == DisplayMode::Dual && virtual_missing {
+        if (mode == DisplayMode::Dual && !virtual_exists) || exited_dual {
             stop_wayvnc_process(&state).await;
         }
         spawn_wayvnc_for_output(&state, target_output.as_deref(), quality).await?;
     }
 
-    Ok(Json(current_vnc_status(&state).await))
+    Ok(Json(current_vnc_status(&state, exited_dual).await))
 }
 
 pub async fn vnc_set_mode(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<SetModePayload>,
 ) -> Result<Json<VncStatus>, AppError> {
+    let _op = state.vnc_op_lock.lock().await;
     let prev_mode = *state.display_mode.read().await;
     let prev_preset = *state.display_preset.read().await;
     let prev_quality = *state.stream_quality.read().await;
@@ -320,17 +343,15 @@ pub async fn vnc_set_mode(
     let next_preset = payload.preset.unwrap_or(prev_preset);
     let next_quality = payload.quality.unwrap_or(prev_quality);
     let monitors_before = read_monitors().await;
-    let virtual_missing = find_virtual_monitor(&monitors_before).is_none();
-
-    *state.display_mode.write().await = next_mode;
-    *state.display_preset.write().await = next_preset;
-    *state.stream_quality.write().await = next_quality;
+    let virtual_exists = find_virtual_monitor(&monitors_before).is_some();
+    let virtual_missing = !virtual_exists;
 
     let wayvnc_profile_changed = prev_quality.use_gpu() != next_quality.use_gpu()
         || prev_quality.max_fps() != next_quality.max_fps();
 
     let needs_restart = prev_mode != next_mode
         || (next_mode == DisplayMode::Dual && (prev_preset != next_preset || virtual_missing))
+        || (next_mode == DisplayMode::Mirror && virtual_exists)
         || wayvnc_profile_changed
         || !is_vnc_port_open(state.config.vnc_port).await;
 
@@ -338,33 +359,51 @@ pub async fn vnc_set_mode(
         stop_wayvnc_process(&state).await;
     }
 
+    let mut exited_dual = false;
     let target_output: Option<String> = match next_mode {
         DisplayMode::Dual => {
             if prev_mode != DisplayMode::Dual || prev_preset != next_preset || virtual_missing {
-                ensure_virtual_output(next_preset).await?;
+                if let Err(err) = ensure_virtual_output(next_preset).await {
+                    let _ = remove_virtual_output().await;
+                    *state.display_mode.write().await = DisplayMode::Mirror;
+                    return Err(err);
+                }
             }
             Some(VIRTUAL_OUTPUT_NAME.to_owned())
         }
         DisplayMode::Mirror => {
-            if prev_mode != DisplayMode::Mirror {
-                remove_virtual_output().await;
+            if prev_mode != DisplayMode::Mirror || virtual_exists {
+                exited_dual = remove_virtual_output().await;
             }
             let monitors = read_monitors().await;
             pick_primary_monitor(&monitors).map(|m| m.name.clone())
         }
     };
 
-    if needs_restart {
-        spawn_wayvnc_for_output(&state, target_output.as_deref(), next_quality).await?;
+    if needs_restart
+        && let Err(err) = spawn_wayvnc_for_output(&state, target_output.as_deref(), next_quality).await
+    {
+        if next_mode == DisplayMode::Dual {
+            let _ = remove_virtual_output().await;
+            *state.display_mode.write().await = DisplayMode::Mirror;
+        }
+        return Err(err);
     }
 
-    Ok(Json(current_vnc_status(&state).await))
+    *state.display_mode.write().await = next_mode;
+    *state.display_preset.write().await = next_preset;
+    *state.stream_quality.write().await = next_quality;
+
+    Ok(Json(current_vnc_status(&state, exited_dual).await))
 }
 
 pub async fn vnc_stop(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
+    let _op = state.vnc_op_lock.lock().await;
     stop_wayvnc_process(&state).await;
     *state.vnc_gpu_active.write().await = false;
-    Ok(Json(current_vnc_status(&state).await))
+    let exited_dual = remove_virtual_output().await;
+    *state.display_mode.write().await = DisplayMode::Mirror;
+    Ok(Json(current_vnc_status(&state, exited_dual).await))
 }
 
 pub async fn ws_vnc(
@@ -449,6 +488,17 @@ mod tests {
         assert_eq!(StreamQuality::Sharp.max_fps(), 60);
         assert!(!StreamQuality::Compat.use_gpu());
         assert_eq!(StreamQuality::Compat.max_fps(), 30);
+    }
+
+    #[test]
+    fn disables_gpu_only_on_headless_virtual_output() {
+        assert!(should_use_gpu_for_output(StreamQuality::Smooth, Some("eDP-1")));
+        assert!(should_use_gpu_for_output(StreamQuality::Eco, None));
+        assert!(!should_use_gpu_for_output(StreamQuality::Compat, Some("eDP-1")));
+        assert!(!should_use_gpu_for_output(
+            StreamQuality::Smooth,
+            Some(VIRTUAL_OUTPUT_NAME)
+        ));
     }
 }
 

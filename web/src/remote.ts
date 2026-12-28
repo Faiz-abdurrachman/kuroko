@@ -1344,9 +1344,9 @@ export function createRemotePanel(opts: {
     const codecRow = document.createElement('div');
     codecRow.className = 'audio-pill-row';
     const codecs: Array<{ id: AudioCodecMode; label: string }> = [
-      { id: 'opus', label: 'Opus Hemat' },
+      { id: 'opus', label: 'Opus ★' },
       { id: 'pcm48', label: 'Wi-Fi PCM' },
-      { id: 'pcm24', label: 'Mono Hemat' },
+      { id: 'pcm24', label: 'Mono 24k' },
     ];
     for (const c of codecs) {
       const btn = document.createElement('button');

@@ -45,18 +45,22 @@ const WORKLET_CODE = `
 class KurokoRingPlayer extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.cap = Math.max(24000, Math.round(sampleRate * 0.55));
+    this.cap = Math.max(48000, Math.round(sampleRate * 1.1));
     this.left = new Float32Array(this.cap);
     this.right = new Float32Array(this.cap);
     this.readIdx = 0;
     this.writeIdx = 0;
     this.buffered = 0;
     this.started = false;
-    this.prebuffer = Math.round(sampleRate * 0.045);
-    this.targetCap = Math.round(sampleRate * 0.055);
-    this.maxCap = Math.round(sampleRate * 0.145);
+    this.basePrebufferMs = 180;
+    this.prebufferMs = this.basePrebufferMs;
+    this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
+    this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
+    this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
     this.lastL = 0;
     this.lastR = 0;
+    this.fadeInLeft = 0;
+    this.fadeInLen = 48;
     this.underruns = 0;
     this.overflows = 0;
     this.statsCounter = 0;
@@ -68,8 +72,13 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
         this.readIdx = this.writeIdx;
         this.buffered = 0;
         this.started = false;
+        this.prebufferMs = 160;
+        this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
+        this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
+        this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
         this.lastL = 0;
         this.lastR = 0;
+        this.fadeInLeft = this.fadeInLen;
         return;
       }
       if (msg.type === 'push') {
@@ -86,15 +95,17 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
             this.readIdx = (this.readIdx + 1) % this.cap;
           }
         }
-        // Prevent cumulative drift/lag on Wi-Fi spikes by snapping back to low-latency target
+        // Only trim excessive backlog to avoid abrupt cuts during normal Wi-Fi bursts
         if (this.buffered > this.maxCap) {
           const drop = this.buffered - this.targetCap;
           this.readIdx = (this.readIdx + drop) % this.cap;
           this.buffered = this.targetCap;
+          this.fadeInLeft = this.fadeInLen;
           this.overflows++;
         }
         if (!this.started && this.buffered >= this.prebuffer) {
           this.started = true;
+          this.fadeInLeft = this.fadeInLen;
         }
       }
     };
@@ -128,6 +139,13 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
       this.buffered = 0;
       this.started = false;
       this.underruns++;
+      // Adapt buffer upward automatically on harsh Wi-Fi jitter spikes (up to 320 ms)
+      if (this.prebufferMs < 320) {
+        this.prebufferMs = Math.min(320, this.prebufferMs + 50);
+        this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
+        this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
+        this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
+      }
       for (; i < n; i++) {
         this.lastL *= 0.94;
         this.lastR *= 0.94;
@@ -136,8 +154,14 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
       }
     } else {
       for (let i = 0; i < n; i++) {
-        const sl = this.left[this.readIdx];
-        const sr = this.right[this.readIdx];
+        let sl = this.left[this.readIdx];
+        let sr = this.right[this.readIdx];
+        if (this.fadeInLeft > 0) {
+          const g = 1 - this.fadeInLeft / this.fadeInLen;
+          sl *= g;
+          sr *= g;
+          this.fadeInLeft--;
+        }
         this.readIdx = (this.readIdx + 1) % this.cap;
         this.lastL = sl;
         this.lastR = sr;
@@ -153,6 +177,7 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
       this.port.postMessage({
         type: 'stats',
         latencyMs: Math.round((this.buffered / sampleRate) * 1000),
+        targetMs: this.prebufferMs,
         underruns: this.underruns,
         overflows: this.overflows,
       });

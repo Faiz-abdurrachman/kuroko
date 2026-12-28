@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod auth;
 pub mod files;
 pub mod hypr;
@@ -39,6 +40,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/remote/status", get(remote::get_status))
         .route("/api/remote/volume", post(remote::set_volume))
         .route("/api/remote/brightness", post(remote::set_brightness))
+        .route("/api/audio/status", get(audio::get_status))
+        .route("/api/audio/stop", post(audio::stop_audio))
+        .route("/ws/audio", get(audio::ws_audio))
         .route("/ws/mic", get(mic::ws_mic))
         .route("/api/hypr/state", get(hypr::get_state))
         .route("/api/hypr/action", post(hypr::run_action))

@@ -175,6 +175,9 @@ export function createScreenPanel(opts: {
   let connectEpoch = 0;
   let switchingMode = false;
   let refreshTimers: number[] = [];
+  let reconnectTimer: number | undefined;
+  let reconnectAttempt = 0;
+  const RECONNECT_DELAYS_MS = [450, 900, 1800, 3000, 4500];
 
   // Virtual Trackpad & Camera Zoom/Pan state
   let fbW = 1366;
@@ -609,6 +612,9 @@ export function createScreenPanel(opts: {
       if (announceLabel && res.label) {
         showToast(res.label);
       }
+      if (displayMode === 'dual' && action.startsWith('ws_')) {
+        window.setTimeout(() => requestFullRefresh(), 120);
+      }
       return res;
     } catch (e) {
       showToast((e as Error).message);
@@ -630,6 +636,30 @@ export function createScreenPanel(opts: {
     } catch {
       // ignore momentarily
     }
+  }
+
+  function clearReconnectTimer(): void {
+    if (reconnectTimer !== undefined) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+  }
+
+  function scheduleReconnect(): void {
+    if (!isActive || switchingMode || rfb || connecting) return;
+    if (document.visibilityState === 'hidden') return;
+    clearReconnectTimer();
+    const delay =
+      RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+    reconnectAttempt += 1;
+    overlayEl?.classList.remove('hidden');
+    if (overlayTextEl) overlayTextEl.textContent = 'Menghubungkan ulang layar...';
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = undefined;
+      if (isActive && !switchingMode && !rfb && !connecting) {
+        void connect();
+      }
+    }, delay);
   }
 
   function clearRefreshTimers(): void {
@@ -660,6 +690,7 @@ export function createScreenPanel(opts: {
 
   function destroyRfb(): void {
     clearRefreshTimers();
+    clearReconnectTimer();
     h264Handle?.destroy();
     h264Handle = null;
     if (rfb) {
@@ -676,6 +707,7 @@ export function createScreenPanel(opts: {
   function disconnect(): void {
     connectEpoch += 1;
     connecting = false;
+    reconnectAttempt = 0;
     virtualMic.stop();
     scroller?.cancel();
     closeLaptopKbdFn?.();
@@ -687,10 +719,14 @@ export function createScreenPanel(opts: {
 
   async function connect(): Promise<void> {
     if (!isActive || !hostEl || connecting || rfb) return;
+    clearReconnectTimer();
     const myEpoch = ++connectEpoch;
     connecting = true;
     overlayEl?.classList.remove('hidden');
-    if (overlayTextEl) overlayTextEl.textContent = 'Menghubungkan layar...';
+    if (overlayTextEl) {
+      overlayTextEl.textContent =
+        reconnectAttempt > 0 ? 'Menghubungkan ulang layar...' : 'Menghubungkan layar...';
+    }
 
     try {
       let st = await api<VncStatusResponse>('/api/vnc/start', { method: 'POST' });
@@ -720,6 +756,7 @@ export function createScreenPanel(opts: {
         connecting = false;
         opts.onConnectionChange?.(false);
         if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+        scheduleReconnect();
       }
       return;
     }
@@ -757,6 +794,8 @@ export function createScreenPanel(opts: {
       client.addEventListener('connect', () => {
         if (rfb !== client) return;
         connecting = false;
+        reconnectAttempt = 0;
+        clearReconnectTimer();
         overlayEl?.classList.add('hidden');
         opts.onConnectionChange?.(true);
         if (client._fbWidth && client._fbHeight) {
@@ -782,8 +821,7 @@ export function createScreenPanel(opts: {
         rfb = null;
         opts.onConnectionChange?.(false);
         if (!switchingMode && isActive) {
-          overlayEl?.classList.remove('hidden');
-          if (overlayTextEl) overlayTextEl.textContent = 'Layar terputus';
+          scheduleReconnect();
         }
       });
 
@@ -792,13 +830,24 @@ export function createScreenPanel(opts: {
       connecting = false;
       opts.onConnectionChange?.(false);
       if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+      scheduleReconnect();
     }
   }
 
   async function setDisplayMode(nextMode: DisplayMode, nextPreset?: DisplayPreset): Promise<void> {
     if (switchingMode) return;
+    if (
+      nextMode === displayMode &&
+      (nextMode === 'mirror' || !nextPreset || nextPreset === displayPreset) &&
+      rfb
+    ) {
+      displayMenuBackdropEl?.classList.add('hidden');
+      return;
+    }
     switchingMode = true;
     connectEpoch += 1;
+    reconnectAttempt = 0;
+    clearReconnectTimer();
     displayMenuBackdropEl?.classList.add('hidden');
     overlayEl?.classList.remove('hidden');
     if (overlayTextEl) {
@@ -987,7 +1036,10 @@ export function createScreenPanel(opts: {
     retryBtn.type = 'button';
     retryBtn.className = 'btn primary';
     retryBtn.textContent = 'Hubungkan Layar';
-    retryBtn.addEventListener('click', () => void connect());
+    retryBtn.addEventListener('click', () => {
+      reconnectAttempt = 0;
+      void connect();
+    });
 
     overlayEl.append(overlayTextEl, retryBtn);
     stage.appendChild(overlayEl);
@@ -1508,6 +1560,18 @@ export function createScreenPanel(opts: {
 
     renderDisplayMenu();
     renderWorkspaces();
+
+    const tryResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (isActive && !switchingMode && !rfb && !connecting) {
+        reconnectAttempt = 0;
+        void refreshWorkspaces();
+        void connect();
+      }
+    };
+    document.addEventListener('visibilitychange', tryResume);
+    window.addEventListener('pageshow', tryResume);
+    window.addEventListener('online', tryResume);
   }
 
   return {

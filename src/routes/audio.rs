@@ -164,6 +164,27 @@ fn encode_packet(pkt_type: u8, seq: u32, payload: &[u8]) -> Bytes {
     Bytes::from(buf)
 }
 
+fn build_pw_cat_args(target_sink: &str, sample_rate: u32, channels: u8) -> Vec<String> {
+    let clean_target = target_sink.strip_suffix(".monitor").unwrap_or(target_sink);
+    vec![
+        "--record".to_owned(),
+        "--raw".to_owned(),
+        "--target".to_owned(),
+        clean_target.to_owned(),
+        "--properties".to_owned(),
+        "stream.capture.sink=true".to_owned(),
+        "--rate".to_owned(),
+        sample_rate.to_string(),
+        "--channels".to_owned(),
+        channels.to_string(),
+        "--format".to_owned(),
+        "f32".to_owned(),
+        "--latency".to_owned(),
+        format!("{FRAME_MS}ms"),
+        "-".to_owned(),
+    ]
+}
+
 async fn run_pactl(args: &[&str]) -> Option<String> {
     let wenv = detect_wayland_env();
     let out = Command::new("pactl")
@@ -440,7 +461,8 @@ async fn handle_audio_stream(
                             return;
                         }
                     }
-                    (format!("{PHONE_SINK_NAME}.monitor"), Some(prev), true)
+                    // PipeWire native pw-cat expects the sink node name (no `.monitor` suffix) plus stream.capture.sink=true
+                    (PHONE_SINK_NAME.to_owned(), Some(prev), true)
                 }
                 Err(err) => {
                     warn!("failed setting up phone audio sink: {err}");
@@ -480,28 +502,15 @@ async fn handle_audio_stream(
                 .await;
                 return;
             }
-            (format!("{cur_sink}.monitor"), Some(cur_sink), false)
+            (cur_sink.clone(), Some(cur_sink), false)
         }
     };
 
     let wenv = detect_wayland_env();
     // Always capture f32le from PipeWire: avoids s16 wrapping distortion when sink volume > 100%
+    let pw_args = build_pw_cat_args(&capture_target, actual_sr, actual_ch);
     let mut rec = match Command::new("pw-cat")
-        .args([
-            "--record",
-            "--raw",
-            "--target",
-            &capture_target,
-            "--rate",
-            &actual_sr.to_string(),
-            "--channels",
-            &actual_ch.to_string(),
-            "--format",
-            "f32",
-            "--latency",
-            &format!("{FRAME_MS}ms"),
-            "-",
-        ])
+        .args(&pw_args)
         .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -706,5 +715,20 @@ mod tests {
             pick_restore_sink(&sinks, Some(PHONE_SINK_NAME)),
             Some("bluez_output.24_11.1".to_owned())
         );
+    }
+
+    #[test]
+    fn build_pw_cat_args_targets_sink_monitor_without_suffix() {
+        let args = build_pw_cat_args("kuroko_phone_out.monitor", 48_000, 2);
+        let target_idx = args.iter().position(|a| a == "--target").expect("target flag");
+        assert_eq!(args[target_idx + 1], "kuroko_phone_out");
+        assert!(!args[target_idx + 1].ends_with(".monitor"));
+        let prop_idx = args
+            .iter()
+            .position(|a| a == "--properties")
+            .expect("properties flag");
+        assert_eq!(args[prop_idx + 1], "stream.capture.sink=true");
+        let fmt_idx = args.iter().position(|a| a == "--format").expect("format flag");
+        assert_eq!(args[fmt_idx + 1], "f32");
     }
 }

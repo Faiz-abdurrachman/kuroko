@@ -1707,6 +1707,111 @@ body.force-landscape .laptop-kbd.full-mode .lk-row {
   padding: 7px 9px;
 }
 
+/* Laptop -> Phone Audio Output Controls */
+.remote-mini-btn.audio-active {
+  background: rgba(34, 197, 94, 0.18);
+  border-color: rgba(74, 222, 128, 0.55);
+  color: #bbf7d0;
+}
+
+.audio-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.audio-badge.live {
+  color: #86efac;
+  border-color: rgba(74, 222, 128, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+}
+
+.audio-badge.err {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.audio-pill-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.audio-pill {
+  min-height: 40px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 0 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.audio-pill.codec {
+  min-height: 34px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.audio-pill.active {
+  background: var(--text);
+  color: var(--ink-on-light);
+  border-color: transparent;
+}
+
+.audio-pill.codec.active {
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+
+.audio-pill:active {
+  opacity: 0.85;
+}
+
+.audio-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.audio-meta-text {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.audio-sync-btn {
+  min-height: 26px !important;
+  padding: 0 8px !important;
+  font-size: 11px !important;
+  flex-shrink: 0;
+}
+
+.audio-sync-btn.hidden {
+  display: none;
+}
+
 /* Keep Big Keyboard tall & comfortable in landscape + force-landscape */
 @media (orientation: landscape) and (max-height: 520px) {
   .laptop-kbd.full-mode {

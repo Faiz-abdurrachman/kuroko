@@ -1,4 +1,5 @@
 import { api, dismissToast, showToast, wsUrl } from './api';
+import { AudioCodecMode, AudioOutputMode, AudioOutState, createAudioOutController } from './audio_out';
 import { CODE_TO_EVDEV, createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createVirtualMicStreamer } from './mic_stream';
 import { MIC_SVG, STOP_SVG } from './voice';
@@ -8,6 +9,9 @@ const KBD_SVG =
 
 const MEDIA_SVG =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>';
+
+const HEADPHONES_SVG =
+  '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>';
 
 const SETTINGS_KEY = 'kuroko_remote_settings';
 
@@ -173,6 +177,12 @@ export function createRemotePanel(opts: {
   let settingsBackdropEl: HTMLElement | null = null;
   let renderSettingsFn: (() => void) | null = null;
   let laptopKbd: LaptopKeyboardController | null = null;
+  let audioStripBtn: HTMLButtonElement | null = null;
+  let audioBadgeEl: HTMLElement | null = null;
+  let audioMetaEl: HTMLElement | null = null;
+  let audioSyncBtn: HTMLButtonElement | null = null;
+  const audioModeBtns = new Map<AudioOutputMode, HTMLButtonElement>();
+  const audioCodecBtns = new Map<AudioCodecMode, HTMLButtonElement>();
 
   // Scroll inertia state
   let scrollRaf = 0;
@@ -393,6 +403,69 @@ export function createRemotePanel(opts: {
   }
 
   const virtualMic = createVirtualMicStreamer();
+  const audioOut = createAudioOutController();
+
+  const CODEC_LABELS: Record<AudioCodecMode, string> = {
+    opus: 'Opus 96k',
+    pcm48: 'Wi-Fi PCM',
+    pcm24: 'Mono 24k',
+  };
+
+  function renderAudioUi(st: AudioOutState): void {
+    const isActive = st.mode !== 'laptop' && (st.status === 'streaming' || st.status === 'connecting');
+    if (audioStripBtn) {
+      audioStripBtn.classList.toggle('audio-active', isActive);
+      audioStripBtn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      audioStripBtn.title = isActive
+        ? 'Suara aktif di HP/Keduanya — tap untuk kembali ke Laptop'
+        : 'Pindahkan suara laptop ke HP';
+    }
+    audioModeBtns.forEach((btn, mode) => {
+      btn.classList.toggle('active', st.mode === mode && st.status !== 'error');
+      if (mode === 'laptop' && st.status === 'error') {
+        btn.classList.add('active');
+      }
+      btn.setAttribute('aria-pressed', st.mode === mode ? 'true' : 'false');
+    });
+    audioCodecBtns.forEach((btn, codec) => {
+      btn.classList.toggle('active', st.codec === codec);
+      btn.setAttribute('aria-pressed', st.codec === codec ? 'true' : 'false');
+    });
+    if (audioBadgeEl) {
+      audioBadgeEl.classList.toggle('live', st.status === 'streaming');
+      audioBadgeEl.classList.toggle('err', st.status === 'error');
+      if (st.status === 'connecting') {
+        audioBadgeEl.textContent = 'Menghubungkan...';
+      } else if (st.status === 'streaming') {
+        const who = st.mode === 'phone' ? 'HP' : 'Keduanya';
+        audioBadgeEl.textContent = st.latencyMs > 0 ? `${who} · ~${st.latencyMs} ms` : `${who} · Aktif`;
+      } else if (st.status === 'error') {
+        audioBadgeEl.textContent = 'Gagal';
+      } else {
+        audioBadgeEl.textContent = 'Laptop';
+      }
+    }
+    if (audioMetaEl) {
+      if (st.status === 'error' && st.error) {
+        audioMetaEl.textContent = st.error;
+      } else if (st.status === 'connecting') {
+        audioMetaEl.textContent = `Menyiapkan ${CODEC_LABELS[st.activeCodec]}...`;
+      } else if (st.status === 'streaming') {
+        const ch = st.channels === 1 ? 'mono' : 'stereo';
+        const kbps = st.bitrateKbps > 0 ? `${st.bitrateKbps} kbps` : CODEC_LABELS[st.activeCodec];
+        const fallbackNote =
+          st.codec === 'opus' && st.activeCodec !== 'opus' ? ' (fallback)' : '';
+        audioMetaEl.textContent = `${CODEC_LABELS[st.activeCodec]}${fallbackNote} · ${kbps} · ${Math.round(st.sampleRate / 1000)} kHz ${ch}`;
+      } else if (st.codec === 'opus' && st.opusSupported === false) {
+        audioMetaEl.textContent = 'Mati · Browser pakai fallback Mono 24k';
+      } else {
+        audioMetaEl.textContent = 'Mati · Suara keluar dari Laptop';
+      }
+    }
+    if (audioSyncBtn) {
+      audioSyncBtn.classList.toggle('hidden', st.status !== 'streaming');
+    }
+  }
 
   function syncMicButtons(recording: boolean): void {
     if (micBtnDock) {
@@ -639,8 +712,11 @@ export function createRemotePanel(opts: {
     const fwd10Btn = mkStripBtn('⏩', 'Maju 10 detik', () => void dispatchHypr('media_seek_fwd'));
     const vDownMini = mkStripBtn('🔉', 'Volume turun', () => void dispatchHypr('vol_down'));
     const vUpMini = mkStripBtn('🔊', 'Volume naik', () => void dispatchHypr('vol_up'));
+    audioStripBtn = mkStripBtn('', 'Pindahkan suara laptop ke HP', () => void audioOut.togglePhone());
+    audioStripBtn.innerHTML = HEADPHONES_SVG;
+    audioStripBtn.setAttribute('aria-label', 'Output suara HP');
 
-    stripActions.append(back10Btn, stripPlayBtn, fwd10Btn, vDownMini, vUpMini);
+    stripActions.append(back10Btn, stripPlayBtn, fwd10Btn, vDownMini, vUpMini, audioStripBtn);
     stripEl.append(stripTitleEl, stripActions);
     container.appendChild(stripEl);
 
@@ -1235,6 +1311,69 @@ export function createRemotePanel(opts: {
     volCtrlRow.append(volMuteBtn, volMinus, volSliderEl, volPlus);
     volCard.append(volHead, volCtrlRow);
 
+    // Output Suara (Laptop -> HP audio streaming) card
+    const audioCard = document.createElement('div');
+    audioCard.className = 'remote-card audio-card';
+
+    const audioHead = document.createElement('div');
+    audioHead.className = 'remote-slider-head';
+    const audioTitle = document.createElement('span');
+    audioTitle.textContent = 'Output Suara';
+    audioBadgeEl = document.createElement('span');
+    audioBadgeEl.className = 'audio-badge';
+    audioBadgeEl.textContent = 'Laptop';
+    audioHead.append(audioTitle, audioBadgeEl);
+
+    const modeRow = document.createElement('div');
+    modeRow.className = 'audio-pill-row';
+    const modes: Array<{ id: AudioOutputMode; label: string }> = [
+      { id: 'laptop', label: 'Laptop' },
+      { id: 'phone', label: 'HP' },
+      { id: 'both', label: 'Keduanya' },
+    ];
+    for (const m of modes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'audio-pill';
+      btn.textContent = m.label;
+      btn.addEventListener('click', () => void audioOut.setMode(m.id));
+      audioModeBtns.set(m.id, btn);
+      modeRow.appendChild(btn);
+    }
+
+    const codecRow = document.createElement('div');
+    codecRow.className = 'audio-pill-row';
+    const codecs: Array<{ id: AudioCodecMode; label: string }> = [
+      { id: 'opus', label: 'Opus Hemat' },
+      { id: 'pcm48', label: 'Wi-Fi PCM' },
+      { id: 'pcm24', label: 'Mono Hemat' },
+    ];
+    for (const c of codecs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'audio-pill codec';
+      btn.textContent = c.label;
+      btn.addEventListener('click', () => void audioOut.setCodec(c.id));
+      audioCodecBtns.set(c.id, btn);
+      codecRow.appendChild(btn);
+    }
+
+    const metaRow = document.createElement('div');
+    metaRow.className = 'audio-meta-row';
+    audioMetaEl = document.createElement('span');
+    audioMetaEl.className = 'audio-meta-text';
+    audioMetaEl.textContent = 'Mati · Suara keluar dari Laptop';
+
+    audioSyncBtn = document.createElement('button');
+    audioSyncBtn.type = 'button';
+    audioSyncBtn.className = 'btn sm audio-sync-btn hidden';
+    audioSyncBtn.textContent = 'Sync';
+    audioSyncBtn.title = 'Reset buffer agar suara pas dengan video';
+    audioSyncBtn.addEventListener('click', () => audioOut.syncBuffer());
+    metaRow.append(audioMetaEl, audioSyncBtn);
+
+    audioCard.append(audioHead, modeRow, codecRow, metaRow);
+
     // Brightness slider card
     brightRowEl = document.createElement('div');
     brightRowEl.className = 'remote-card';
@@ -1306,7 +1445,7 @@ export function createRemotePanel(opts: {
       mkTile('🔒 Lock Laptop', 'lock'),
     );
 
-    mediaPanelEl.append(mediaTop, nowCard, volCard, brightRowEl, quickGrid);
+    mediaPanelEl.append(mediaTop, nowCard, volCard, audioCard, brightRowEl, quickGrid);
     container.appendChild(mediaPanelEl);
 
     // 5. Collapsible Hyprland Shortcut Drawer + Sup+Shift Move Picker (identical to Screen!)
@@ -1652,6 +1791,7 @@ export function createRemotePanel(opts: {
     renderSettings();
     renderWorkspaces();
     renderStatusUi();
+    audioOut.onChange(renderAudioUi);
     setSubMode('touchpad');
 
     window.addEventListener('blur', () => {

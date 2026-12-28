@@ -118,6 +118,18 @@ sequenceDiagram
 2. **Why create `AudioContext` before `await getUserMedia()`?**
    iOS Safari strictly enforces user-gesture gating on WebAudio. Creating `new AudioContext()` *after* `await navigator.mediaDevices.getUserMedia(...)` loses the synchronous gesture context, causing Safari to leave `AudioContext` suspended and stream all-zero PCM frames. Creating and calling `audioCtx.resume()` synchronously at the start of the tap handler guarantees live microphone capture on iPhone.
 
+### Laptop → Phone Audio Streaming (`src/routes/audio.rs`, `web/src/audio_out.ts`)
+
+Kuroko also supports low-latency audio routing from the laptop to the phone inside the `Remote` tab (without streaming video):
+
+- **Output modes**:
+  - `Laptop` (default, 0 overhead)
+  - `HP` (`mode=phone`): creates a `module-null-sink` named `kuroko_phone_out`, stores `prev_sink`, moves active sink-inputs and default sink to `kuroko_phone_out`, and streams `kuroko_phone_out.monitor` so the laptop goes silent while audio plays only on the phone.
+  - `Keduanya` (`mode=both`): captures `<default_sink>.monitor` directly without touching default sink routing or muting the laptop.
+- **Direct `libopus` FFI + `f32` capture**: Links system `libopus` (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`, 48 kHz stereo, 20 ms frames, 96 kbps `OPUS_SIGNAL_MUSIC` ≈ 12 KB/s) with zero extra Cargo crates, plus `pcm48` (48 kHz stereo `s16le`) and `pcm24` (24 kHz mono `s16le`) modes. Capture always runs `pw-cat --record --raw --format f32 --latency 20ms -` because PipeWire `s16` monitor capture wraps/clips harshly when sink volume exceeds 100%; floats are encoded directly via `opus_encode_float` or safely clamped before `Int16LE` conversion.
+- **Frontend jitter-buffered playback**: `web/src/audio_out.ts` creates/resumes `AudioContext({ latencyHint: 'interactive' })` synchronously inside the user gesture, sets `navigator.audioSession.type = 'playback'` (iOS 17+ silent-switch bypass), decodes `0x01` Opus frames via WebCodecs `AudioDecoder` (auto-falling back to `pcm24` if unsupported or after decode errors), and plays through an inline `AudioWorkletProcessor` ring buffer (45 ms prebuffer, 145 ms overflow snap-back to prevent cumulative drift).
+- **Restore safety**: Each `/ws/audio` session carries a monotonic ID (`audio_seq` + `audio_cancel`) under `audio_lock`. `restore_audio_routing()` refuses to override the user's active Bluetooth/physical sink unless `kuroko_phone_out` is actually present or set as default, and triggers on `Laptop` toggle, WS `"stop"`/close, `pagehide`/`beforeunload` (`keepalive`), or daemon shutdown (`AppState::cleanup()`).
+
 ---
 
 ## 6. Direct Paste, Real Wayland Enter & Live Hyprland Binds (`src/routes/hypr.rs`)

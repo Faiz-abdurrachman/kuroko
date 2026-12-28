@@ -227,8 +227,8 @@ body.kbd-open .mic-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
-  padding: calc(5px + var(--safe-top)) calc(8px + var(--safe-right)) 5px calc(8px + var(--safe-left));
+  gap: 4px;
+  padding: calc(5px + var(--safe-top)) calc(6px + var(--safe-right)) 5px calc(6px + var(--safe-left));
   min-height: calc(44px + var(--safe-top));
   background: var(--bg);
   border-bottom: 1px solid var(--border);
@@ -239,14 +239,15 @@ body.kbd-open .mic-btn {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   flex-shrink: 0;
 }
 
 .topbar-right .btn.sm {
   white-space: nowrap;
-  padding: 0 8px;
+  padding: 0 6px;
+  min-width: 29px;
   flex-shrink: 0;
 }
 
@@ -277,7 +278,7 @@ body.kbd-open .mic-btn {
 
 .tab-btn {
   min-height: 32px;
-  padding: 0 7.5px;
+  padding: 0 6.5px;
   border: none;
   border-radius: 7px;
   background: transparent;
@@ -1850,4 +1851,141 @@ body.force-landscape .laptop-kbd.full-mode .lk-key.fn {
 body.force-landscape .remote-click-btn {
   min-height: 34px;
 }
+
+/* Cinema / Fullscreen Mode (auto in landscape + 1-tap manual toggle in portrait/landscape) */
+.cinema-pill {
+  display: none;
+  position: absolute;
+  top: calc(8px + var(--safe-top));
+  right: calc(8px + var(--safe-right));
+  z-index: 95;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(10, 11, 13, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition: opacity 0.25s ease;
+}
+
+body.cinema-mode .cinema-pill {
+  display: inline-flex;
+}
+
+body.cinema-mode.force-landscape .cinema-pill {
+  top: calc(8px + var(--safe-left));
+  right: calc(8px + var(--safe-bottom));
+}
+
+.cinema-pill.dimmed {
+  opacity: 0.28;
+}
+
+.cinema-pill-btn {
+  min-height: 30px;
+  min-width: 30px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+
+.cinema-pill-btn:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.cinema-pill-btn.active {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+body.cinema-mode .topbar,
+body.cinema-mode .screen-ws-row,
+body.cinema-mode .prompt-bar,
+body.cinema-mode .screen-dock,
+body.cinema-mode .quick-keys,
+body.cinema-mode .remote-strip,
+body.cinema-mode .cam-top,
+body.cinema-mode .cam-stick,
+body.cinema-mode .scroll-rail,
+body.cinema-mode .remote-click-bar {
+  display: none !important;
+}
+
+/* Re-show prompt bar transiently while typing on mobile keyboard inside Cinema mode */
+body.cinema-mode.kbd-open .prompt-bar,
+body.cinema-mode.kbd-open .screen-dock {
+  display: flex !important;
+}
+
+body.cinema-mode .vnc-stage {
+  background: #050608;
+}
+
+body.cinema-mode .term-stage {
+  padding: calc(4px + var(--safe-top)) calc(6px + var(--safe-right)) calc(4px + var(--safe-bottom)) calc(6px + var(--safe-left));
+}
+
+body.cinema-mode.force-landscape .term-stage {
+  padding: calc(4px + var(--safe-right)) calc(6px + var(--safe-bottom)) calc(4px + var(--safe-left)) calc(6px + var(--safe-top));
+}
+
+body.cinema-mode .remote-pad-wrap {
+  padding: calc(4px + var(--safe-top)) calc(4px + var(--safe-right)) calc(4px + var(--safe-bottom)) calc(4px + var(--safe-left));
+}
+
+/* Screen Fit vs Fill (cover) scaling */
+.vnc-canvas-host.fill-mode > div {
+  width: 100% !important;
+  height: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  overflow: hidden !important;
+}
+
+.vnc-canvas-host.fill-mode canvas {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+}
+
+body.cinema-mode .vnc-canvas-host > div {
+  width: 100% !important;
+  height: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  overflow: hidden !important;
+}
+
+body.cinema-mode .vnc-canvas-host canvas {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain !important;
+}
+
+body.cinema-mode .vnc-canvas-host.fill-mode canvas {
+  object-fit: cover !important;
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .cinema-pill {
+    top: calc(6px + var(--safe-top));
+    right: calc(8px + var(--safe-right));
+  }
+}
+
 

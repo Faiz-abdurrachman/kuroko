@@ -124,12 +124,18 @@ interface InternalRfb extends RFB, RfbInternals {
   _sendMouse?: (x: number, y: number, mask: number) => void;
 }
 
+export type FitMode = 'fit' | 'fill';
+
 export interface ScreenController {
   mount(container: HTMLElement): void;
   onActivate(): void;
   onDeactivate(): void;
   openDisplayMenu(): void;
   refreshWorkspaces(): Promise<void>;
+  getFitMode(): FitMode;
+  toggleFitMode(): FitMode;
+  onCinemaChange(active: boolean): void;
+  toggleMediaPlayPause(): void;
   updateWorkspaces(
     activeId: number,
     workspaces: WorkspaceItem[],
@@ -143,6 +149,8 @@ export interface ScreenController {
 export function createScreenPanel(opts: {
   onWorkspaceChange: (activeId: number, dualActive: boolean, laptopWsId: number | null) => void;
   onConnectionChange?: (online: boolean) => void;
+  isAutoCinema?: () => boolean;
+  onToggleAutoCinema?: () => void;
 }): ScreenController {
   let rfb: InternalRfb | null = null;
   let h264Handle: SafeH264Handle | null = null;
@@ -167,6 +175,13 @@ export function createScreenPanel(opts: {
   let displayMode: DisplayMode = 'mirror';
   let displayPreset: DisplayPreset = 'hd';
   let streamQuality: StreamQuality = loadSavedQuality();
+  let fitMode: FitMode = (() => {
+    try {
+      return localStorage.getItem('kuroko_screen_fit') === 'fill' ? 'fill' : 'fit';
+    } catch {
+      return 'fit';
+    }
+  })();
   let serverGpuActive = false;
   let serverMaxFps = 60;
   let workspaces: WorkspaceItem[] = [];
@@ -997,7 +1012,7 @@ export function createScreenPanel(opts: {
     stage.className = 'vnc-stage';
 
     hostEl = document.createElement('div');
-    hostEl.className = 'vnc-canvas-host';
+    hostEl.className = `vnc-canvas-host${fitMode === 'fill' ? ' fill-mode' : ''}`;
     stage.appendChild(hostEl);
 
     scroller = createSmoothScroller({
@@ -1542,6 +1557,21 @@ export function createScreenPanel(opts: {
       }
       menuEl.append(qualLabel, qualRow);
 
+      if (opts.onToggleAutoCinema && opts.isAutoCinema) {
+        const autoBtn = document.createElement('button');
+        autoBtn.type = 'button';
+        const isOn = opts.isAutoCinema();
+        autoBtn.className = `popover-item${isOn ? ' active' : ''}`;
+        autoBtn.textContent = isOn
+          ? '✓ Auto Fullscreen saat Landscape'
+          : 'Auto Fullscreen saat Landscape: Mati';
+        autoBtn.addEventListener('click', () => {
+          opts.onToggleAutoCinema?.();
+          renderDisplayMenu();
+        });
+        menuEl.appendChild(autoBtn);
+      }
+
       const stats = h264Handle?.getStats();
       const codecText = stats?.h264Active
         ? `H.264 GPU · ${serverMaxFps}fps`
@@ -1596,6 +1626,29 @@ export function createScreenPanel(opts: {
       }
     },
     refreshWorkspaces,
+    getFitMode() {
+      return fitMode;
+    },
+    toggleFitMode() {
+      fitMode = fitMode === 'fill' ? 'fit' : 'fill';
+      try {
+        localStorage.setItem('kuroko_screen_fit', fitMode);
+      } catch {
+        // ignore storage errors
+      }
+      hostEl?.classList.toggle('fill-mode', fitMode === 'fill');
+      return fitMode;
+    },
+    onCinemaChange(active) {
+      if (active) {
+        displayMenuBackdropEl?.classList.add('hidden');
+        camHud?.close();
+        closeLaptopKbdFn?.();
+      }
+    },
+    toggleMediaPlayPause() {
+      void dispatchHypr('media_play_pause');
+    },
     updateWorkspaces(activeId, list, dualActive, nextLaptopWs, nextLaptopTitle, nextPhoneTitle) {
       applyHyprState(activeId, list, dualActive, nextLaptopWs, nextLaptopTitle, nextPhoneTitle);
     },

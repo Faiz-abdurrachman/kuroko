@@ -20,6 +20,7 @@ export interface TerminalController {
   setPromptText(text: string): void;
   openMenu(): void;
   getCurrentSession(): string;
+  focusPrompt(): void;
   destroy(): void;
 }
 
@@ -451,6 +452,11 @@ export function createTerminalPanel(opts: {
       popoverBackdropEl?.classList.toggle('hidden');
     },
     getCurrentSession: () => currentSession,
+    focusPrompt() {
+      if (!promptInputEl) return;
+      document.body.classList.add('kbd-open');
+      promptInputEl.focus();
+    },
     destroy() {
       opts.voice.stop();
       intentionalClose = true;

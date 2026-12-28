@@ -128,6 +128,7 @@ async function setLandscapeLock(
         await orientation.lock('landscape');
         lockedLandscape = true;
         rotateBtn?.classList.add('active-lock');
+        onAfterResize();
         window.setTimeout(onAfterResize, 160);
         return;
       } catch {
@@ -139,6 +140,7 @@ async function setLandscapeLock(
       lockedLandscape = true;
       document.body.classList.add('force-landscape');
       rotateBtn?.classList.add('active-lock');
+      onAfterResize();
       window.setTimeout(onAfterResize, 120);
       showToast('Landscape terkunci');
     } else {
@@ -156,6 +158,7 @@ async function setLandscapeLock(
     } catch {
       // ignore
     }
+    onAfterResize();
     window.setTimeout(onAfterResize, 120);
     showToast('Portrait');
   }
@@ -221,8 +224,26 @@ function renderShell(): void {
   let remoteCtrl: RemoteController | null = null;
   const voice = createVoiceListener();
 
+  const AUTO_CINEMA_KEY = 'kuroko_auto_cinema';
+  let autoLandscapeCinema = (() => {
+    try {
+      return localStorage.getItem(AUTO_CINEMA_KEY) !== '0';
+    } catch {
+      return true;
+    }
+  })();
+  let manualCinema = false;
+  let landscapeCinemaDismissed = false;
+  let cinemaActive = false;
+  let pillDimTimer: number | undefined;
+  const landscapeMql = window.matchMedia('(orientation: landscape) and (max-height: 520px)');
+
   const REFRESH_SVG =
     '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+  const FULLSCREEN_SVG =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><polyline points="21 15 21 21 15 21"/><polyline points="3 9 3 3 9 3"/></svg>';
+  const EXIT_FULL_SVG =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
 
   appEl.innerHTML = `
     <div class="shell">
@@ -236,11 +257,13 @@ function renderShell(): void {
           </div>
         </div>
         <div class="topbar-right">
-          <button id="top-context" type="button" class="btn sm mono" title="Mode layar Mirror / Dual">WS 1 ▾</button>
+          <button id="top-context" type="button" class="btn sm mono" title="Mode layar Mirror / Dual">WS 1▾</button>
           <button id="top-refresh" type="button" class="btn sm" title="Refresh" aria-label="Refresh">${REFRESH_SVG}</button>
           <button id="top-rotate" type="button" class="btn sm" title="Landscape / Portrait">⤢</button>
+          <button id="top-cinema" type="button" class="btn sm" title="Fullscreen (sembunyikan tombol)" aria-label="Fullscreen">${FULLSCREEN_SVG}</button>
         </div>
       </header>
+      <div id="cinema-pill" class="cinema-pill" role="toolbar" aria-label="Kontrol Fullscreen"></div>
       <main class="workspace">
         <section class="panel active" id="panel-screen"></section>
         <section class="panel" id="panel-term"></section>
@@ -253,7 +276,138 @@ function renderShell(): void {
   const contextBtn = document.getElementById('top-context') as HTMLButtonElement;
   const refreshBtn = document.getElementById('top-refresh') as HTMLButtonElement;
   const rotateBtn = document.getElementById('top-rotate') as HTMLButtonElement;
+  const cinemaBtn = document.getElementById('top-cinema') as HTMLButtonElement;
+  const cinemaPillEl = document.getElementById('cinema-pill') as HTMLElement;
   const tabBtns = appEl.querySelectorAll<HTMLButtonElement>('.tab-btn');
+
+  function wakeCinemaPill(): void {
+    cinemaPillEl.classList.remove('dimmed');
+    window.clearTimeout(pillDimTimer);
+    if (cinemaActive) {
+      pillDimTimer = window.setTimeout(() => {
+        cinemaPillEl.classList.add('dimmed');
+      }, 2800);
+    }
+  }
+
+  function exitCinemaMode(): void {
+    manualCinema = false;
+    if (lockedLandscape || landscapeMql.matches) {
+      landscapeCinemaDismissed = true;
+    }
+    syncCinemaMode();
+  }
+
+  function enterCinemaMode(): void {
+    landscapeCinemaDismissed = false;
+    manualCinema = true;
+    syncCinemaMode();
+  }
+
+  function renderCinemaPill(): void {
+    cinemaPillEl.innerHTML = '';
+
+    const exitBtn = document.createElement('button');
+    exitBtn.type = 'button';
+    exitBtn.className = 'cinema-pill-btn';
+    exitBtn.title = 'Keluar Fullscreen';
+    exitBtn.setAttribute('aria-label', 'Keluar Fullscreen');
+    exitBtn.innerHTML = `${EXIT_FULL_SVG}<span>Keluar</span>`;
+    exitBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (cinemaPillEl.classList.contains('dimmed')) {
+        wakeCinemaPill();
+        return;
+      }
+      exitCinemaMode();
+    });
+    cinemaPillEl.appendChild(exitBtn);
+
+    if (activeTab === 'screen') {
+      const fitMode = screenCtrl?.getFitMode() ?? 'fit';
+      const fitBtn = document.createElement('button');
+      fitBtn.type = 'button';
+      fitBtn.className = `cinema-pill-btn${fitMode === 'fill' ? ' active' : ''}`;
+      fitBtn.textContent = fitMode === 'fill' ? 'Fill' : 'Fit';
+      fitBtn.title = fitMode === 'fill' ? 'Ubah ke Fit (tampil utuh)' : 'Ubah ke Fill (penuhi layar)';
+      fitBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (cinemaPillEl.classList.contains('dimmed')) {
+          wakeCinemaPill();
+          return;
+        }
+        const next = screenCtrl?.toggleFitMode() ?? 'fit';
+        fitBtn.textContent = next === 'fill' ? 'Fill' : 'Fit';
+        fitBtn.classList.toggle('active', next === 'fill');
+        showToast(next === 'fill' ? 'Layar Fill (penuh)' : 'Layar Fit (utuh)');
+        wakeCinemaPill();
+      });
+
+      const playBtn = document.createElement('button');
+      playBtn.type = 'button';
+      playBtn.className = 'cinema-pill-btn';
+      playBtn.textContent = '⏯';
+      playBtn.title = 'Play / Pause media laptop';
+      playBtn.setAttribute('aria-label', 'Play atau Pause');
+      playBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (cinemaPillEl.classList.contains('dimmed')) {
+          wakeCinemaPill();
+          return;
+        }
+        screenCtrl?.toggleMediaPlayPause();
+        wakeCinemaPill();
+      });
+      cinemaPillEl.append(fitBtn, playBtn);
+    } else if (activeTab === 'term') {
+      const kbdBtn = document.createElement('button');
+      kbdBtn.type = 'button';
+      kbdBtn.className = 'cinema-pill-btn';
+      kbdBtn.textContent = '⌨';
+      kbdBtn.title = 'Munculkan keyboard terminal';
+      kbdBtn.setAttribute('aria-label', 'Keyboard terminal');
+      kbdBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (cinemaPillEl.classList.contains('dimmed')) {
+          wakeCinemaPill();
+          return;
+        }
+        termCtrl?.focusPrompt();
+        wakeCinemaPill();
+      });
+      cinemaPillEl.appendChild(kbdBtn);
+    }
+  }
+
+  cinemaPillEl.addEventListener('click', () => wakeCinemaPill());
+
+  function syncCinemaMode(): void {
+    const isLandscape = lockedLandscape || landscapeMql.matches;
+    if (!isLandscape) {
+      landscapeCinemaDismissed = false;
+    }
+    const shouldBeCinema =
+      manualCinema || (autoLandscapeCinema && isLandscape && !landscapeCinemaDismissed);
+    const changed = shouldBeCinema !== cinemaActive;
+    cinemaActive = shouldBeCinema;
+    document.body.classList.toggle('cinema-mode', cinemaActive);
+    cinemaBtn.classList.toggle('active-lock', cinemaActive);
+    if (cinemaActive) {
+      renderCinemaPill();
+      wakeCinemaPill();
+    } else {
+      window.clearTimeout(pillDimTimer);
+      cinemaPillEl.classList.remove('dimmed');
+    }
+    if (changed) {
+      screenCtrl?.onCinemaChange(cinemaActive);
+      if (activeTab === 'term') {
+        termCtrl?.fit();
+        window.setTimeout(() => termCtrl?.fit(), 100);
+        window.setTimeout(() => termCtrl?.fit(), 260);
+      }
+    }
+  }
 
   function syncTopDot(): void {
     const online =
@@ -265,7 +419,7 @@ function renderShell(): void {
     if (wsId !== undefined) activeWsId = wsId;
     if (isDual !== undefined) dualActive = isDual;
     if (activeTab === 'term') {
-      contextBtn.textContent = `${termCtrl?.getCurrentSession() || 'vibe'} ▾`;
+      contextBtn.textContent = `${termCtrl?.getCurrentSession() || 'vibe'}▾`;
       contextBtn.title = 'Pilih sesi tmux';
       contextBtn.classList.remove('dual-pill');
       contextBtn.disabled = false;
@@ -294,10 +448,19 @@ function renderShell(): void {
     activeTab = next;
     updateContextButton();
     syncTopDot();
+    if (cinemaActive) {
+      renderCinemaPill();
+      wakeCinemaPill();
+    }
     if (next === 'term') termCtrl?.onActivate();
     if (next === 'screen') screenCtrl?.onActivate();
     if (next === 'remote') remoteCtrl?.onActivate();
   }
+
+  const handleResizeAndCinema = () => {
+    syncCinemaMode();
+    if (activeTab === 'term') termCtrl?.fit();
+  };
 
   async function handleVoiceTranscript(text: string): Promise<void> {
     const intent = parseVoiceCommand(text, activeTab);
@@ -311,7 +474,7 @@ function renderShell(): void {
         return;
 
       case 'landscape':
-        await setLandscapeLock(intent.enable, rotateBtn, () => termCtrl?.fit());
+        await setLandscapeLock(intent.enable, rotateBtn, handleResizeAndCinema);
         return;
 
       case 'new_tmux':
@@ -363,6 +526,22 @@ function renderShell(): void {
       screenOnline = online;
       if (activeTab === 'screen') syncTopDot();
     },
+    isAutoCinema: () => autoLandscapeCinema,
+    onToggleAutoCinema: () => {
+      autoLandscapeCinema = !autoLandscapeCinema;
+      landscapeCinemaDismissed = false;
+      try {
+        localStorage.setItem(AUTO_CINEMA_KEY, autoLandscapeCinema ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      syncCinemaMode();
+      showToast(
+        autoLandscapeCinema
+          ? 'Auto Fullscreen saat Landscape: ON'
+          : 'Auto Fullscreen saat Landscape: OFF',
+      );
+    },
   });
   screenCtrl.mount(document.getElementById('panel-screen')!);
 
@@ -372,7 +551,7 @@ function renderShell(): void {
       termOnline = online;
       if (activeTab === 'term') {
         syncTopDot();
-        contextBtn.textContent = `${session} ▾`;
+        contextBtn.textContent = `${session}▾`;
       }
     },
     onVoiceTranscript: (txt) => void handleVoiceTranscript(txt),
@@ -389,7 +568,7 @@ function renderShell(): void {
       screenCtrl?.updateWorkspaces(wsId, list, isDual, laptopWs, laptopTitle, phoneTitle);
     },
     onToggleLandscape: () => {
-      void setLandscapeLock(!lockedLandscape, rotateBtn, () => termCtrl?.fit());
+      void setLandscapeLock(!lockedLandscape, rotateBtn, handleResizeAndCinema);
     },
   });
   remoteCtrl.mount(document.getElementById('panel-remote')!);
@@ -397,9 +576,9 @@ function renderShell(): void {
   // Immediately connect Screen on launch since Screen is primary
   screenCtrl.onActivate();
 
-  setupViewportSync(() => {
-    if (activeTab === 'term') termCtrl?.fit();
-  });
+  setupViewportSync(handleResizeAndCinema);
+  landscapeMql.addEventListener?.('change', handleResizeAndCinema);
+  syncCinemaMode();
 
   tabBtns.forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab as ActiveTab));
@@ -416,7 +595,15 @@ function renderShell(): void {
   });
 
   rotateBtn.addEventListener('click', () => {
-    void setLandscapeLock(!lockedLandscape, rotateBtn, () => termCtrl?.fit());
+    void setLandscapeLock(!lockedLandscape, rotateBtn, handleResizeAndCinema);
+  });
+
+  cinemaBtn.addEventListener('click', () => {
+    if (cinemaActive) {
+      exitCinemaMode();
+    } else {
+      enterCinemaMode();
+    }
   });
 
   const currentScriptSrc =

@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+};
 use tokio::{
     process::Child,
     sync::{Mutex, RwLock},
@@ -51,6 +55,35 @@ impl StreamQuality {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOutputMode {
+    #[default]
+    Laptop,
+    Phone,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodecMode {
+    #[default]
+    Opus,
+    Pcm48,
+    Pcm24,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AudioRuntimeInfo {
+    pub active: bool,
+    pub mode: AudioOutputMode,
+    pub codec: AudioCodecMode,
+    pub prev_sink: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bitrate_kbps: u32,
+}
+
 /// Tracks an active Tailscale-bound TCP port forwarder for previewing localhost dev servers.
 pub struct PortBridge {
     pub bridge_port: u16,
@@ -75,6 +108,10 @@ pub struct AppState {
     pub display_mode: RwLock<DisplayMode>,
     pub display_preset: RwLock<DisplayPreset>,
     pub stream_quality: RwLock<StreamQuality>,
+    pub audio_lock: Mutex<()>,
+    pub audio_seq: AtomicU64,
+    pub audio_cancel: Mutex<Option<(u64, CancellationToken)>>,
+    pub audio_runtime: RwLock<AudioRuntimeInfo>,
     pub port_bridges: Mutex<HashMap<u16, PortBridge>>,
     pub http_client: reqwest::Client,
     pub shutdown: CancellationToken,
@@ -103,15 +140,28 @@ impl AppState {
             display_mode: RwLock::new(DisplayMode::Mirror),
             display_preset: RwLock::new(DisplayPreset::Hd),
             stream_quality: RwLock::new(StreamQuality::Smooth),
+            audio_lock: Mutex::new(()),
+            audio_seq: AtomicU64::new(1),
+            audio_cancel: Mutex::new(None),
+            audio_runtime: RwLock::new(AudioRuntimeInfo::default()),
             port_bridges: Mutex::new(HashMap::new()),
             http_client,
             shutdown: CancellationToken::new(),
         })
     }
 
-    /// Cleanly terminate child processes, virtual outputs, and active TCP bridges on shutdown.
+    /// Cleanly terminate child processes, audio streams, virtual outputs, and active TCP bridges on shutdown.
     pub async fn cleanup(&self) {
         self.shutdown.cancel();
+
+        if let Some((_, cancel)) = self.audio_cancel.lock().await.take() {
+            cancel.cancel();
+        }
+        {
+            let _a = self.audio_lock.lock().await;
+            let prev = self.audio_runtime.read().await.prev_sink.clone();
+            crate::routes::audio::restore_audio_routing(prev.as_deref()).await;
+        }
 
         let mut bridges = self.port_bridges.lock().await;
         for (_, bridge) in bridges.drain() {

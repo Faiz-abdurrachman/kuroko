@@ -378,14 +378,20 @@ pub async fn clamp_floating_windows() {
 
 /// Move workspace `target_ws` onto `kuroko-phone` and activate it atomically without stealing laptop focus or warping the cursor.
 pub async fn switch_phone_workspace(target_ws: i32) -> Result<(), AppError> {
-    let monitors = read_monitors().await;
+    let (monitors, ws_list) = tokio::join!(read_monitors(), read_workspaces_raw());
     let primary_name = pick_primary_monitor(&monitors)
         .map(|m| m.name.clone())
         .unwrap_or_else(|| "eDP-1".to_owned());
+    let ws_exists = ws_list.iter().any(|w| w.id == target_ws);
     let orig_no_warps = read_no_warps().await;
 
+    let move_cmd = if ws_exists {
+        format!("dispatch moveworkspacetomonitor {target_ws} {VIRTUAL_OUTPUT_NAME} ; ")
+    } else {
+        String::new()
+    };
     let batch = format!(
-        "keyword cursor:no_warps true ; dispatch moveworkspacetomonitor {target_ws} {VIRTUAL_OUTPUT_NAME} ; dispatch focusmonitor {VIRTUAL_OUTPUT_NAME} ; dispatch workspace {target_ws} ; dispatch focusmonitor {primary_name} ; {}",
+        "keyword cursor:no_warps true ; {move_cmd}dispatch focusmonitor {VIRTUAL_OUTPUT_NAME} ; dispatch workspace {target_ws} ; dispatch focusmonitor {primary_name} ; {}",
         no_warps_restore_cmd(orig_no_warps)
     );
     run_hyprctl(&["--batch", &batch]).await?;
@@ -703,6 +709,52 @@ async fn run_on_phone_monitor_preserving_laptop(
     Ok(())
 }
 
+fn format_window_dispatch_batch(
+    target_addr: &str,
+    dispatcher: &str,
+    arg: Option<&str>,
+    primary_name: Option<&str>,
+    primary_ws: Option<i32>,
+    orig_no_warps: bool,
+) -> String {
+    let action_cmd = match arg {
+        Some(a) if !a.is_empty() => format!("dispatch {dispatcher} {a}"),
+        _ => format!("dispatch {dispatcher}"),
+    };
+    let restore = match (primary_name, primary_ws) {
+        (Some(name), Some(ws)) if ws > 0 => {
+            format!(" ; dispatch focusmonitor {name} ; dispatch workspace {ws}")
+        }
+        (Some(name), _) => format!(" ; dispatch focusmonitor {name}"),
+        _ => String::new(),
+    };
+    format!(
+        "keyword cursor:no_warps true ; dispatch focuswindow address:{target_addr} ; {action_cmd}{restore} ; {}",
+        no_warps_restore_cmd(orig_no_warps)
+    )
+}
+
+/// Run dispatchers that ignore `,address:<addr>` (e.g. `fullscreen`, `fullscreenstate`) strictly on `target_addr`
+/// while restoring the laptop monitor focus, workspace, and cursor warp setting.
+async fn run_on_window_preserving_laptop(
+    pmon: Option<&MonitorInfo>,
+    target_addr: &str,
+    dispatcher: &str,
+    arg: Option<&str>,
+) -> Result<(), AppError> {
+    let orig_no_warps = read_no_warps().await;
+    let batch = format_window_dispatch_batch(
+        target_addr,
+        dispatcher,
+        arg,
+        pmon.map(|m| m.name.as_str()),
+        pmon.map(|m| m.active_ws),
+        orig_no_warps,
+    );
+    run_hyprctl(&["--batch", &batch]).await?;
+    Ok(())
+}
+
 fn is_dangerous_bind(b: &HyprBindRaw) -> bool {
     let desc = b.description.to_lowercase();
     let arg = b.arg.to_lowercase();
@@ -846,6 +898,15 @@ pub async fn run_action(
             {
                 if let Some(win) = resolve_target_window(Some(vm)).await {
                     let app_name = format_window_label(&win.class, &win.title);
+                    if win.fullscreen != 0 || win.fullscreen_client != 0 {
+                        let _ = run_on_window_preserving_laptop(
+                            pmon.as_ref(),
+                            &win.address,
+                            "fullscreenstate",
+                            Some("0 0"),
+                        )
+                        .await;
+                    }
                     let move_spec = format!("{},address:{}", pm.active_ws, win.address);
                     run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
                     clamp_floating_windows().await;
@@ -868,6 +929,15 @@ pub async fn run_action(
                     .map(|w| w.lastwindow.as_str());
                 if let Some(win) = pick_window_on_workspace(&clients, pm.active_ws, last_addr) {
                     let app_name = format_window_label(&win.class, &win.title);
+                    if win.fullscreen != 0 || win.fullscreen_client != 0 {
+                        let _ = run_on_window_preserving_laptop(
+                            pmon.as_ref(),
+                            &win.address,
+                            "fullscreenstate",
+                            Some("0 0"),
+                        )
+                        .await;
+                    }
                     let move_spec = format!("{},address:{}", vm.active_ws, win.address);
                     run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
                     clamp_floating_windows().await;
@@ -1002,8 +1072,13 @@ pub async fn run_action(
         "fullscreen" => {
             if let Some(vm) = &vmon {
                 if let Some(win) = resolve_target_window(Some(vm)).await {
-                    let arg = format!("0,address:{}", win.address);
-                    run_hyprctl(&["dispatch", "fullscreen", &arg]).await?;
+                    run_on_window_preserving_laptop(
+                        pmon.as_ref(),
+                        &win.address,
+                        "fullscreen",
+                        Some("0"),
+                    )
+                    .await?;
                 }
             } else {
                 run_hyprctl(&["dispatch", "fullscreen", "0"]).await?;
@@ -1018,7 +1093,13 @@ pub async fn run_action(
                 "0 2"
             };
             if vmon.is_some() && !win.address.is_empty() {
-                run_on_phone_monitor_preserving_laptop(pmon.as_ref(), "fullscreenstate", Some(target)).await?;
+                run_on_window_preserving_laptop(
+                    pmon.as_ref(),
+                    &win.address,
+                    "fullscreenstate",
+                    Some(target),
+                )
+                .await?;
             } else {
                 run_hyprctl(&["dispatch", "fullscreenstate", target]).await?;
             }
@@ -1440,6 +1521,31 @@ mod tests {
             format_window_label("brave-browser", "Brave Browser"),
             "Brave Browser"
         );
+    }
+
+    #[test]
+    fn formats_window_dispatch_batch_preserving_laptop_focus() {
+        let batch = format_window_dispatch_batch(
+            "0xabc123",
+            "fullscreen",
+            Some("0"),
+            Some("eDP-1"),
+            Some(2),
+            false,
+        );
+        assert!(batch.contains("dispatch focuswindow address:0xabc123 ; dispatch fullscreen 0"));
+        assert!(!batch.contains(",address:"));
+        assert!(batch.ends_with("dispatch focusmonitor eDP-1 ; dispatch workspace 2 ; keyword cursor:no_warps false"));
+
+        let restore_true = format_window_dispatch_batch(
+            "0xdef456",
+            "fullscreenstate",
+            Some("0 0"),
+            Some("eDP-1"),
+            None,
+            true,
+        );
+        assert!(restore_true.ends_with("dispatch focusmonitor eDP-1 ; keyword cursor:no_warps true"));
     }
 }
 

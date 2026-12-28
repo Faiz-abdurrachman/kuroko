@@ -56,6 +56,18 @@ async fn is_vnc_port_open(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).await.is_ok()
 }
 
+async fn is_wayvnc_alive(state: &AppState) -> bool {
+    let mut guard = state.vnc_child.lock().await;
+    if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return true,
+            _ => *guard = None,
+        }
+    }
+    drop(guard);
+    is_vnc_port_open(state.config.vnc_port).await
+}
+
 fn preset_dimensions(preset: DisplayPreset, primary_w: u32, primary_h: u32) -> (u32, u32) {
     match preset {
         DisplayPreset::Hd => (1280, 720),
@@ -259,7 +271,7 @@ async fn spawn_wayvnc_for_output(
 
 async fn current_vnc_status(state: &AppState, exited_dual: bool) -> VncStatus {
     let port = state.config.vnc_port;
-    let running = is_vnc_port_open(port).await;
+    let running = is_wayvnc_alive(state).await;
     let mode = *state.display_mode.read().await;
     let preset = *state.display_preset.read().await;
     let quality = *state.stream_quality.read().await;
@@ -301,11 +313,15 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
     let quality = *state.stream_quality.read().await;
     let monitors_before = read_monitors().await;
     let virtual_exists = find_virtual_monitor(&monitors_before).is_some();
+    let alive = is_wayvnc_alive(&state).await;
 
     let mut exited_dual = false;
     let target_output: Option<String> = match mode {
         DisplayMode::Dual => {
-            ensure_virtual_output(preset).await?;
+            // Avoid re-applying `hyprctl keyword monitor` and stalling 460ms when Dual is already live
+            if !virtual_exists || !alive {
+                ensure_virtual_output(preset).await?;
+            }
             Some(VIRTUAL_OUTPUT_NAME.to_owned())
         }
         DisplayMode::Mirror => {
@@ -318,9 +334,7 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
         }
     };
 
-    let needs_spawn = !is_vnc_port_open(state.config.vnc_port).await
-        || (mode == DisplayMode::Dual && !virtual_exists)
-        || exited_dual;
+    let needs_spawn = !alive || (mode == DisplayMode::Dual && !virtual_exists) || exited_dual;
     if needs_spawn {
         if (mode == DisplayMode::Dual && !virtual_exists) || exited_dual {
             stop_wayvnc_process(&state).await;
@@ -353,7 +367,7 @@ pub async fn vnc_set_mode(
         || (next_mode == DisplayMode::Dual && (prev_preset != next_preset || virtual_missing))
         || (next_mode == DisplayMode::Mirror && virtual_exists)
         || wayvnc_profile_changed
-        || !is_vnc_port_open(state.config.vnc_port).await;
+        || !is_wayvnc_alive(&state).await;
 
     if needs_restart {
         stop_wayvnc_process(&state).await;
@@ -414,6 +428,9 @@ pub async fn ws_vnc(
         .on_upgrade(move |socket| bridge_vnc(socket, state))
 }
 
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const WS_IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
     let port = state.config.vnc_port;
     let stream = match TcpStream::connect(("127.0.0.1", port)).await {
@@ -425,21 +442,62 @@ async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
     };
     let _ = stream.set_nodelay(true);
 
+    let mode = *state.display_mode.read().await;
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let shutdown = state.shutdown.clone();
 
     let mut tcp_buf = vec![0u8; 128 * 1024];
+    let mut ping_iv = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
+    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_iv.tick().await;
+    let mut last_client_rx = tokio::time::Instant::now();
+    let mut bytes_tx: u64 = 0;
+    let reason: &'static str;
 
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => break,
+            _ = shutdown.cancelled() => {
+                reason = "shutdown";
+                break;
+            }
+            _ = ping_iv.tick() => {
+                if last_client_rx.elapsed() > WS_IDLE_CLIENT_TIMEOUT {
+                    reason = "client_ping_timeout";
+                    break;
+                }
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ws_tx.send(Message::Ping(Bytes::from_static(b"k"))),
+                    ).await,
+                    Ok(Ok(()))
+                ) {
+                    reason = "ws_ping_failed";
+                    break;
+                }
+            }
             res = tcp_read.read(&mut tcp_buf) => {
                 match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        reason = "wayvnc_eof";
+                        break;
+                    }
+                    Err(_) => {
+                        reason = "wayvnc_read_err";
+                        break;
+                    }
                     Ok(n) => {
+                        bytes_tx += n as u64;
                         let frame = Bytes::copy_from_slice(&tcp_buf[..n]);
-                        if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(10),
+                                ws_tx.send(Message::Binary(frame)),
+                            ).await,
+                            Ok(Ok(()))
+                        ) {
+                            reason = "ws_send_failed";
                             break;
                         }
                     }
@@ -448,16 +506,33 @@ async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Binary(data))) => {
+                        last_client_rx = tokio::time::Instant::now();
                         if tcp_write.write_all(&data).await.is_err() {
+                            reason = "wayvnc_write_err";
                             break;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) | Some(Ok(Message::Text(_))) => {
+                        last_client_rx = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        reason = "ws_close";
+                        break;
+                    }
+                    None => {
+                        reason = "ws_eof";
+                        break;
+                    }
+                    Some(Err(_)) => {
+                        reason = "ws_read_err";
+                        break;
+                    }
                 }
             }
         }
     }
+
+    info!("vnc bridge closed (mode={mode:?}, reason={reason}, bytes_tx={bytes_tx})");
 }
 
 #[cfg(test)]

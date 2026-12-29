@@ -147,6 +147,9 @@ Kuroko also supports low-latency audio routing from the laptop to the phone insi
 - PTY reads run inside a dedicated `tokio::task::spawn_blocking` loop forwarding byte chunks through a bounded `tokio::sync::mpsc::channel(64)` to the WebSocket writer task.
 - PTY writes are serialized via `Arc<std::sync::Mutex<Box<dyn Write + Send>>>` inside `spawn_blocking`.
 - Session names are strictly validated (`[a-zA-Z0-9_-]{1,32}`) before being passed to `tmux new-session -A -s <name>`.
+- `GET /api/tmux` sorts live `agy-*` sessions first by most recent `#{session_activity}` so mobile attaches directly to the active coding session.
+- `/ws/term` sends WebSocket `Ping` keepalives every `15s` (with `60s` idle timeout and `10s` send timeout) so cellular/4G connections stay stable when idle.
+- **Zero-Video `Term-First` startup**: opening Kuroko with `?tab=term` (or returning to the remembered `kuroko_last_tab`) skips `screenCtrl.onActivate()`, leaving `wayvnc` stopped (`0` video/GPU overhead). Native clients (`Termius` / `Termux` + `mosh`) can also connect over Tailscale SSH for maximum battery/bandwidth savings.
 
 ---
 

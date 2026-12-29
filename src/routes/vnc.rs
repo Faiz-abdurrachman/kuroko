@@ -9,7 +9,11 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{
+    process::Stdio,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -29,6 +33,8 @@ use crate::{
         AppState, DisplayMode, DisplayPreset, StreamQuality, VIRTUAL_OUTPUT_NAME, VIRTUAL_OUTPUT_X,
     },
 };
+
+const MAX_VNC_BRIDGES: u64 = 8;
 
 #[derive(Debug, Serialize)]
 pub struct VncStatus {
@@ -53,7 +59,14 @@ pub struct SetModePayload {
 }
 
 async fn is_vnc_port_open(port: u16) -> bool {
-    TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 async fn is_wayvnc_alive(state: &AppState) -> bool {
@@ -64,8 +77,7 @@ async fn is_wayvnc_alive(state: &AppState) -> bool {
             _ => *guard = None,
         }
     }
-    drop(guard);
-    is_vnc_port_open(state.config.vnc_port).await
+    false
 }
 
 fn preset_dimensions(preset: DisplayPreset, primary_w: u32, primary_h: u32) -> (u32, u32) {
@@ -89,8 +101,9 @@ async fn stop_wayvnc_process(state: &AppState) {
         let _ = child.wait().await;
     }
     drop(guard);
+    *state.vnc_gpu_active.write().await = false;
+    *state.vnc_target_output.write().await = None;
 
-    let _ = Command::new("pkill").args(["-x", "wayvnc"]).status().await;
     for _ in 0..10 {
         if !is_vnc_port_open(state.config.vnc_port).await {
             break;
@@ -99,8 +112,6 @@ async fn stop_wayvnc_process(state: &AppState) {
     }
 }
 
-/// Ensure the headless `kuroko-phone` output exists off-edge at `VIRTUAL_OUTPUT_X`, matches `preset`,
-/// keeps laptop focus/cursor untouched, and has a non-conflicting workspace with rendered content.
 async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppError> {
     let monitors = read_monitors().await;
     let primary = pick_primary_monitor(&monitors).cloned();
@@ -115,7 +126,6 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
 
     let (w, h) = preset_dimensions(preset, primary_w, primary_h);
     let existed = find_virtual_monitor(&monitors).is_some();
-    let orig_no_warps = read_no_warps().await;
 
     if !existed {
         run_hyprctl(&["output", "create", "headless", VIRTUAL_OUTPUT_NAME]).await?;
@@ -123,7 +133,12 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
     }
 
     let spec = format!("{VIRTUAL_OUTPUT_NAME},{w}x{h}@60,{VIRTUAL_OUTPUT_X}x0,1");
-    run_hyprctl(&["keyword", "monitor", &spec]).await?;
+    if let Err(err) = run_hyprctl(&["keyword", "monitor", &spec]).await {
+        if !existed {
+            let _ = rescue_and_remove_virtual_output().await;
+        }
+        return Err(err);
+    }
     tokio::time::sleep(Duration::from_millis(180)).await;
 
     let refreshed = read_monitors().await;
@@ -136,7 +151,6 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
         let _ = switch_phone_workspace(chosen_ws).await;
     }
 
-    // Safety guard: keep primary laptop monitor on its original workspace & focused without cursor warp
     if let Some(pm) = &primary
         && primary_ws > 0
     {
@@ -144,19 +158,21 @@ async fn ensure_virtual_output(preset: DisplayPreset) -> Result<(u32, u32), AppE
         if let Some(cur_pm) = after.iter().find(|m| m.name == pm.name)
             && cur_pm.active_ws != primary_ws
         {
+            let orig_no_warps = read_no_warps().await;
             let restore_nw = if orig_no_warps { "true" } else { "false" };
             let batch = format!(
                 "keyword cursor:no_warps true ; dispatch moveworkspacetomonitor {primary_ws} {} ; dispatch focusmonitor {} ; dispatch workspace {primary_ws} ; keyword cursor:no_warps {restore_nw}",
                 pm.name, pm.name
             );
-            let _ = run_hyprctl(&["--batch", &batch]).await;
+            if run_hyprctl(&["--batch", &batch]).await.is_err() {
+                let _ = run_hyprctl(&["keyword", "cursor:no_warps", restore_nw]).await;
+            }
         }
     } else {
         let _ = run_hyprctl(&["dispatch", "focusmonitor", &primary_name]).await;
     }
 
     clamp_floating_windows().await;
-    // Allow Hyprland + waybar to commit at least one complete frame before wayvnc --gpu captures
     tokio::time::sleep(Duration::from_millis(280)).await;
 
     Ok((w, h))
@@ -212,6 +228,7 @@ async fn spawn_wayvnc_once(
             .spawn()
             .map_err(|e| AppError::Internal(format!("gagal menjalankan wayvnc: {e}")))?;
         *guard = Some(child);
+        *state.vnc_target_output.write().await = target_output.map(str::to_owned);
         info!(
             "spawned wayvnc on 127.0.0.1:{port} (output={}, gpu={use_gpu}, max_fps={max_fps}, WAYLAND_DISPLAY={wayland_display})",
             target_output.unwrap_or("default")
@@ -224,13 +241,14 @@ async fn spawn_wayvnc_once(
             *state.vnc_gpu_active.write().await = use_gpu;
             return Ok(());
         }
-        // Fail fast if wayvnc exited prematurely (e.g. missing VA-API / DRM render node)
         {
             let mut guard = state.vnc_child.lock().await;
             if let Some(child) = guard.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
                 *guard = None;
+                *state.vnc_target_output.write().await = None;
+                *state.vnc_gpu_active.write().await = false;
                 return Err(AppError::Internal(format!(
                     "wayvnc berhenti saat startup (gpu={use_gpu}, status={status})"
                 )));
@@ -239,15 +257,14 @@ async fn spawn_wayvnc_once(
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
+    // Reap hung wayvnc instead of leaving it orphaned in state.vnc_child.
+    stop_wayvnc_process(state).await;
     Err(AppError::Internal(
-        "wayvnc sudah dijalankan tapi port VNC belum merespons".to_owned(),
+        "wayvnc timeout saat menunggu port VNC".to_owned(),
     ))
 }
 
 fn should_use_gpu_for_output(quality: StreamQuality, target_output: Option<&str>) -> bool {
-    // wayvnc --gpu v0.10.2 + AMD VA-API can lock onto an uninitialized 0x606060 DMA-BUF frame
-    // on newly created 1280x720 headless outputs; CPU capture delivers crisp pixels on frame 0
-    // and avoids competing with hardware video decode on the laptop monitor.
     quality.use_gpu() && target_output != Some(VIRTUAL_OUTPUT_NAME)
 }
 
@@ -318,14 +335,12 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
     let mut exited_dual = false;
     let target_output: Option<String> = match mode {
         DisplayMode::Dual => {
-            // Avoid re-applying `hyprctl keyword monitor` and stalling 460ms when Dual is already live
             if !virtual_exists || !alive {
                 ensure_virtual_output(preset).await?;
             }
             Some(VIRTUAL_OUTPUT_NAME.to_owned())
         }
         DisplayMode::Mirror => {
-            // Reconcile any ghost virtual monitor left behind after a crash/restart
             if virtual_exists {
                 exited_dual = remove_virtual_output().await;
             }
@@ -334,12 +349,20 @@ pub async fn vnc_start(State(state): State<Arc<AppState>>) -> Result<Json<VncSta
         }
     };
 
-    let needs_spawn = !alive || (mode == DisplayMode::Dual && !virtual_exists) || exited_dual;
+    let cur_out = state.vnc_target_output.read().await.clone();
+    let wrong_output = cur_out != target_output;
+    let needs_spawn = !alive || wrong_output || (mode == DisplayMode::Dual && !virtual_exists) || exited_dual;
     if needs_spawn {
-        if (mode == DisplayMode::Dual && !virtual_exists) || exited_dual {
+        if alive {
             stop_wayvnc_process(&state).await;
         }
-        spawn_wayvnc_for_output(&state, target_output.as_deref(), quality).await?;
+        if let Err(err) = spawn_wayvnc_for_output(&state, target_output.as_deref(), quality).await {
+            if mode == DisplayMode::Dual && !virtual_exists {
+                let _ = remove_virtual_output().await;
+                *state.display_mode.write().await = DisplayMode::Mirror;
+            }
+            return Err(err);
+        }
     }
 
     Ok(Json(current_vnc_status(&state, exited_dual).await))
@@ -380,6 +403,8 @@ pub async fn vnc_set_mode(
                 if let Err(err) = ensure_virtual_output(next_preset).await {
                     let _ = remove_virtual_output().await;
                     *state.display_mode.write().await = DisplayMode::Mirror;
+                    *state.vnc_gpu_active.write().await = false;
+                    *state.vnc_target_output.write().await = None;
                     return Err(err);
                 }
             }
@@ -414,7 +439,6 @@ pub async fn vnc_set_mode(
 pub async fn vnc_stop(State(state): State<Arc<AppState>>) -> Result<Json<VncStatus>, AppError> {
     let _op = state.vnc_op_lock.lock().await;
     stop_wayvnc_process(&state).await;
-    *state.vnc_gpu_active.write().await = false;
     let exited_dual = remove_virtual_output().await;
     *state.display_mode.write().await = DisplayMode::Mirror;
     Ok(Json(current_vnc_status(&state, exited_dual).await))
@@ -423,20 +447,43 @@ pub async fn vnc_stop(State(state): State<Arc<AppState>>) -> Result<Json<VncStat
 pub async fn ws_vnc(
     State(state): State<Arc<AppState>>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
-    ws.protocols(["binary"])
-        .on_upgrade(move |socket| bridge_vnc(socket, state))
+) -> Result<impl IntoResponse, AppError> {
+    let active = state.vnc_bridge_count.fetch_add(1, Ordering::AcqRel);
+    if active >= MAX_VNC_BRIDGES {
+        state.vnc_bridge_count.fetch_sub(1, Ordering::AcqRel);
+        return Err(AppError::RateLimited(2));
+    }
+    Ok(ws
+        .protocols(["binary"])
+        .on_upgrade(move |socket| bridge_vnc(socket, state)))
+}
+
+struct BridgeGuard(Arc<AppState>);
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        self.0.vnc_bridge_count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
+    let _guard = BridgeGuard(Arc::clone(&state));
     let port = state.config.vnc_port;
-    let stream = match TcpStream::connect(("127.0.0.1", port)).await {
-        Ok(s) => s,
-        Err(e) => {
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(3),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             warn!("failed connecting VNC bridge to 127.0.0.1:{port}: {e}");
+            return;
+        }
+        Err(_) => {
+            warn!("VNC bridge connect timed out on 127.0.0.1:{port}");
             return;
         }
     };
@@ -507,7 +554,13 @@ async fn bridge_vnc(socket: WebSocket, state: Arc<AppState>) {
                 match maybe_msg {
                     Some(Ok(Message::Binary(data))) => {
                         last_client_rx = tokio::time::Instant::now();
-                        if tcp_write.write_all(&data).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                tcp_write.write_all(&data),
+                            ).await,
+                            Ok(Ok(()))
+                        ) {
                             reason = "wayvnc_write_err";
                             break;
                         }
@@ -576,5 +629,3 @@ mod tests {
         ));
     }
 }
-
-

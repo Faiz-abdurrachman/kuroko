@@ -6,10 +6,12 @@ use axum::{
     },
     response::IntoResponse,
 };
-use futures_util::StreamExt;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
@@ -18,6 +20,10 @@ use crate::{
     state::AppState,
     wayland_input::{RemoteEvent, RemoteSession, parse_binary_event},
 };
+
+const CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const WS_REMOTE_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_REMOTE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize)]
 pub struct RemoteStatus {
@@ -55,12 +61,18 @@ pub struct BrightnessResponse {
     pub brightness: u8,
 }
 
+async fn run_cmd_output(prog: &str, args: &[&str]) -> Option<std::process::Output> {
+    tokio::time::timeout(
+        CMD_TIMEOUT,
+        Command::new(prog).args(args).kill_on_drop(true).output(),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
 pub async fn read_volume() -> (u8, bool) {
-    let Ok(out) = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .await
-    else {
+    let Some(out) = run_cmd_output("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]).await else {
         return (0, false);
     };
     if !out.status.success() {
@@ -81,11 +93,7 @@ pub fn parse_wpctl_volume(raw: &str) -> (u8, bool) {
 }
 
 pub async fn read_brightness() -> Option<u8> {
-    let out = Command::new("brightnessctl")
-        .arg("-m")
-        .output()
-        .await
-        .ok()?;
+    let out = run_cmd_output("brightnessctl", &["-m"]).await?;
     if !out.status.success() {
         return None;
     }
@@ -99,11 +107,8 @@ pub fn parse_brightnessctl_m(raw: &str) -> Option<u8> {
 }
 
 async fn read_media() -> (String, String, String) {
-    let status = Command::new("playerctl")
-        .arg("status")
-        .output()
+    let status = run_cmd_output("playerctl", &["status"])
         .await
-        .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_else(|| "Stopped".to_owned());
@@ -112,11 +117,8 @@ async fn read_media() -> (String, String, String) {
         return (String::new(), String::new(), "Stopped".to_owned());
     }
 
-    let meta = Command::new("playerctl")
-        .args(["metadata", "--format", "{{title}}\t{{artist}}"])
-        .output()
+    let meta = run_cmd_output("playerctl", &["metadata", "--format", "{{title}}\t{{artist}}"])
         .await
-        .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_default();
@@ -152,17 +154,24 @@ pub async fn set_volume(
     Json(payload): Json<VolumePayload>,
 ) -> Result<Json<VolumeResponse>, AppError> {
     if payload.toggle_mute == Some(true) {
-        let _ = Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-            .status()
-            .await;
+        let out = run_cmd_output("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+            .await
+            .ok_or_else(|| AppError::Internal("wpctl set-mute timed out".to_owned()))?;
+        if !out.status.success() {
+            return Err(AppError::Internal("wpctl set-mute failed".to_owned()));
+        }
     } else if let Some(pct) = payload.percent {
         let clamped = pct.min(120);
         let arg = format!("{clamped}%");
-        let _ = Command::new("wpctl")
-            .args(["set-volume", "-l", "1.2", "@DEFAULT_AUDIO_SINK@", &arg])
-            .status()
-            .await;
+        let out = run_cmd_output(
+            "wpctl",
+            &["set-volume", "-l", "1.2", "@DEFAULT_AUDIO_SINK@", &arg],
+        )
+        .await
+        .ok_or_else(|| AppError::Internal("wpctl set-volume timed out".to_owned()))?;
+        if !out.status.success() {
+            return Err(AppError::Internal("wpctl set-volume failed".to_owned()));
+        }
     } else if let Some(delta) = payload.delta {
         let step = delta.unsigned_abs().clamp(1, 25);
         let arg = if delta >= 0 {
@@ -170,10 +179,15 @@ pub async fn set_volume(
         } else {
             format!("{step}%-")
         };
-        let _ = Command::new("wpctl")
-            .args(["set-volume", "-l", "1.2", "@DEFAULT_AUDIO_SINK@", &arg])
-            .status()
-            .await;
+        let out = run_cmd_output(
+            "wpctl",
+            &["set-volume", "-l", "1.2", "@DEFAULT_AUDIO_SINK@", &arg],
+        )
+        .await
+        .ok_or_else(|| AppError::Internal("wpctl set-volume timed out".to_owned()))?;
+        if !out.status.success() {
+            return Err(AppError::Internal("wpctl set-volume failed".to_owned()));
+        }
     }
 
     let (volume, muted) = read_volume().await;
@@ -186,10 +200,12 @@ pub async fn set_brightness(
     if let Some(pct) = payload.percent {
         let clamped = pct.clamp(2, 100);
         let arg = format!("{clamped}%");
-        let _ = Command::new("brightnessctl")
-            .args(["set", &arg])
-            .status()
-            .await;
+        let out = run_cmd_output("brightnessctl", &["set", &arg])
+            .await
+            .ok_or_else(|| AppError::Internal("brightnessctl timed out".to_owned()))?;
+        if !out.status.success() {
+            return Err(AppError::BadRequest("Kontrol kecerahan tidak tersedia".to_owned()));
+        }
     } else if let Some(delta) = payload.delta {
         let step = delta.unsigned_abs().clamp(1, 25);
         let arg = if delta >= 0 {
@@ -197,13 +213,17 @@ pub async fn set_brightness(
         } else {
             format!("{step}%-")
         };
-        let _ = Command::new("brightnessctl")
-            .args(["set", &arg])
-            .status()
-            .await;
+        let out = run_cmd_output("brightnessctl", &["set", &arg])
+            .await
+            .ok_or_else(|| AppError::Internal("brightnessctl timed out".to_owned()))?;
+        if !out.status.success() {
+            return Err(AppError::BadRequest("Kontrol kecerahan tidak tersedia".to_owned()));
+        }
     }
 
-    let brightness = read_brightness().await.unwrap_or(50);
+    let brightness = read_brightness()
+        .await
+        .ok_or_else(|| AppError::BadRequest("Gagal membaca kecerahan layar".to_owned()))?;
     Ok(Json(BrightnessResponse { brightness }))
 }
 
@@ -211,17 +231,36 @@ pub async fn ws_remote(
     State(state): State<Arc<AppState>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_remote_ws(socket, state))
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| handle_remote_ws(socket, state))
 }
 
-async fn handle_remote_ws(mut socket: WebSocket, state: Arc<AppState>) {
+async fn handle_remote_ws(socket: WebSocket, state: Arc<AppState>) {
+    let my_cancel = CancellationToken::new();
+    let my_id = {
+        let mut slot = state.remote_cancel.lock().await;
+        let next_id = slot.as_ref().map(|(id, _)| id + 1).unwrap_or(1);
+        if let Some((_, prev)) = slot.replace((next_id, my_cancel.clone())) {
+            prev.cancel();
+        }
+        next_id
+    };
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
     let session = match tokio::task::spawn_blocking(RemoteSession::spawn).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             warn!("failed starting remote Wayland input session: {e}");
-            let _ = socket
-                .send(Message::Text(format!(r#"{{"error":"{}"}}"#, e.replace('"', "'")).into()))
-                .await;
+            let payload = serde_json::json!({ "error": e }).to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(400),
+                ws_tx.send(Message::Text(payload.into())),
+            )
+            .await;
+            let mut slot = state.remote_cancel.lock().await;
+            if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
+                slot.take();
+            }
             return;
         }
         Err(e) => {
@@ -230,17 +269,41 @@ async fn handle_remote_ws(mut socket: WebSocket, state: Arc<AppState>) {
         }
     };
 
-    let _ = socket
-        .send(Message::Text(r#"{"status":"ready"}"#.into()))
-        .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        ws_tx.send(Message::Text(r#"{"status":"ready"}"#.into())),
+    )
+    .await;
 
     let shutdown = state.shutdown.clone();
+    let mut ping_iv = tokio::time::interval(WS_REMOTE_PING_INTERVAL);
+    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_iv.tick().await;
+    let mut last_client_rx = tokio::time::Instant::now();
+
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            maybe_msg = socket.next() => {
+            _ = my_cancel.cancelled() => break,
+            _ = ping_iv.tick() => {
+                if last_client_rx.elapsed() > WS_REMOTE_IDLE_TIMEOUT {
+                    warn!("remote ws client idle timeout — releasing all Wayland inputs");
+                    break;
+                }
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ws_tx.send(Message::Ping(Bytes::from_static(b"r"))),
+                    ).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Binary(data))) => {
+                        last_client_rx = tokio::time::Instant::now();
                         if let Some(ev) = parse_binary_event(&data)
                             && !session.send(ev)
                         {
@@ -248,19 +311,26 @@ async fn handle_remote_ws(mut socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     Some(Ok(Message::Text(txt))) => {
+                        last_client_rx = tokio::time::Instant::now();
                         if txt.as_str() == "release" {
                             let _ = session.send(RemoteEvent::ReleaseAll);
                         }
                     }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) => {
+                        last_client_rx = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
                 }
             }
         }
     }
 
-    // RemoteSession::drop sends Shutdown and releases all held buttons/keys cleanly
+    // RemoteSession::drop sends Shutdown and joins the input thread so held modifiers/buttons release cleanly
     drop(session);
+    let mut slot = state.remote_cancel.lock().await;
+    if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
+        slot.take();
+    }
 }
 
 #[cfg(test)]

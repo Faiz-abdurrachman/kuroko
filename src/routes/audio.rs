@@ -36,6 +36,9 @@ const FRAME_MS: u32 = 20;
 const OPUS_BITRATE_BPS: c_int = 96_000;
 const PKT_OPUS: u8 = 0x01;
 const PKT_PCM_S16: u8 = 0x02;
+const WS_AUDIO_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_AUDIO_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const CMD_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[repr(C)]
 struct OpusEncoderRaw {
@@ -63,6 +66,7 @@ unsafe extern "C" {
 
 struct OpusEncoder {
     ptr: *mut OpusEncoderRaw,
+    channels: usize,
 }
 
 // SAFETY: An OpusEncoder instance is exclusively owned by one task/thread and carries no global mutable state.
@@ -70,6 +74,9 @@ unsafe impl Send for OpusEncoder {}
 
 impl OpusEncoder {
     fn new(sample_rate: i32, channels: c_int, bitrate_bps: c_int) -> Result<Self, String> {
+        if channels <= 0 || channels > 2 {
+            return Err(format!("unsupported channel count: {channels}"));
+        }
         let mut err: c_int = 0;
         let ptr = unsafe {
             opus_encoder_create(
@@ -79,28 +86,52 @@ impl OpusEncoder {
                 &mut err,
             )
         };
-        if ptr.is_null() || err != OPUS_OK {
+        if ptr.is_null() {
             return Err(format!("opus_encoder_create failed (code {err})"));
         }
-        unsafe {
-            let _ = opus_encoder_ctl(ptr, OPUS_SET_BITRATE_REQUEST, bitrate_bps);
-            let _ = opus_encoder_ctl(ptr, OPUS_SET_COMPLEXITY_REQUEST, 5 as c_int);
-            let _ = opus_encoder_ctl(ptr, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC);
+        if err != OPUS_OK {
+            unsafe { opus_encoder_destroy(ptr) };
+            return Err(format!("opus_encoder_create returned error {err}"));
         }
-        Ok(Self { ptr })
+        unsafe {
+            if opus_encoder_ctl(ptr, OPUS_SET_BITRATE_REQUEST, bitrate_bps) != OPUS_OK {
+                warn!("opus_encoder_ctl SET_BITRATE failed");
+            }
+            if opus_encoder_ctl(ptr, OPUS_SET_COMPLEXITY_REQUEST, 5 as c_int) != OPUS_OK {
+                warn!("opus_encoder_ctl SET_COMPLEXITY failed");
+            }
+            if opus_encoder_ctl(ptr, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC) != OPUS_OK {
+                warn!("opus_encoder_ctl SET_SIGNAL failed");
+            }
+        }
+        Ok(Self {
+            ptr,
+            channels: channels as usize,
+        })
     }
 
     fn encode_float(&mut self, pcm: &[f32], frame_size: c_int, out: &mut [u8]) -> Result<usize, String> {
+        if frame_size <= 0 {
+            return Err("invalid opus frame_size".to_owned());
+        }
+        let needed = (frame_size as usize)
+            .checked_mul(self.channels)
+            .ok_or_else(|| "opus pcm length overflow".to_owned())?;
+        if pcm.len() < needed {
+            return Err("opus pcm buffer shorter than frame_size * channels".to_owned());
+        }
+        let max_bytes =
+            i32::try_from(out.len()).map_err(|_| "opus output buffer exceeds i32::MAX".to_owned())?;
         let n = unsafe {
             opus_encode_float(
                 self.ptr,
                 pcm.as_ptr(),
                 frame_size,
                 out.as_mut_ptr(),
-                out.len() as i32,
+                max_bytes,
             )
         };
-        if n < 0 {
+        if n < 0 || (n as usize) > out.len() {
             return Err(format!("opus_encode_float failed (code {n})"));
         }
         Ok(n as usize)
@@ -169,8 +200,7 @@ fn build_pw_cat_args(target_sink: &str, sample_rate: u32, channels: u8) -> Vec<S
     vec![
         "--record".to_owned(),
         "--raw".to_owned(),
-        "--target".to_owned(),
-        clean_target.to_owned(),
+        format!("--target={clean_target}"),
         "--properties".to_owned(),
         "stream.capture.sink=true".to_owned(),
         "--rate".to_owned(),
@@ -187,12 +217,17 @@ fn build_pw_cat_args(target_sink: &str, sample_rate: u32, channels: u8) -> Vec<S
 
 async fn run_pactl(args: &[&str]) -> Option<String> {
     let wenv = detect_wayland_env();
-    let out = Command::new("pactl")
-        .args(args)
-        .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir)
-        .output()
-        .await
-        .ok()?;
+    let out = tokio::time::timeout(
+        CMD_TIMEOUT,
+        Command::new("pactl")
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -236,10 +271,12 @@ async fn list_sink_inputs() -> Vec<(String, String)> {
 }
 
 async fn unload_stale_phone_sinks() {
+    let token = format!("sink_name={PHONE_SINK_NAME}");
     if let Some(list) = run_pactl(&["list", "short", "modules"]).await {
         for line in list.lines() {
-            if line.contains(PHONE_SINK_NAME)
+            if line.split_whitespace().any(|p| p == token)
                 && let Some(id) = line.split_whitespace().next()
+                && id.chars().all(|c| c.is_ascii_digit())
             {
                 let _ = run_pactl(&["unload-module", id]).await;
             }
@@ -320,12 +357,18 @@ async fn setup_phone_sink() -> Result<(String, String), String> {
         "sink_properties=device.description=Kuroko_Phone_Audio",
     ])
     .await
-    .filter(|s| !s.is_empty())
+    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
     .ok_or_else(|| "Gagal membuat virtual output PipeWire".to_owned())?;
 
     let _ = run_pactl(&["set-sink-mute", PHONE_SINK_NAME, "0"]).await;
     let _ = run_pactl(&["set-sink-volume", PHONE_SINK_NAME, "100%"]).await;
-    let _ = run_pactl(&["set-default-sink", PHONE_SINK_NAME]).await;
+    if run_pactl(&["set-default-sink", PHONE_SINK_NAME])
+        .await
+        .is_none()
+    {
+        let _ = run_pactl(&["unload-module", &mod_id]).await;
+        return Err("Gagal mengarahkan default audio sink ke HP".to_owned());
+    }
 
     for (input_id, _) in inputs_before {
         let _ = run_pactl(&["move-sink-input", &input_id, PHONE_SINK_NAME]).await;
@@ -384,6 +427,15 @@ pub async fn ws_audio(
     ws.on_upgrade(move |socket| handle_audio_stream(socket, state, mode, codec))
 }
 
+async fn send_json_error(socket: &mut WebSocket, msg: &str) {
+    let payload = serde_json::json!({ "error": msg }).to_string();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        socket.send(Message::Text(payload.into())),
+    )
+    .await;
+}
+
 async fn handle_audio_stream(
     mut socket: WebSocket,
     state: Arc<AppState>,
@@ -400,16 +452,93 @@ async fn handle_audio_stream(
         return;
     }
 
-    // Cancel any existing audio stream and register a unique monotonic session ID
-    let my_id = state
-        .audio_seq
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Assign sequence ID strictly inside audio_cancel lock so older tasks can never cancel newer ones.
     let my_cancel = CancellationToken::new();
-    {
+    let my_id = {
         let mut slot = state.audio_cancel.lock().await;
-        if let Some((_, prev)) = slot.replace((my_id, my_cancel.clone())) {
+        let mut seq_guard = state.audio_seq_inner.lock().await;
+        let id = *seq_guard;
+        *seq_guard = id.saturating_add(1);
+        if let Some((_, prev)) = slot.replace((id, my_cancel.clone())) {
             prev.cancel();
         }
+        id
+    };
+
+    // Set up PipeWire routing atomically under audio_lock and publish prev_sink BEFORE releasing the lock.
+    let (capture_target, prev_sink, owns_phone_sink) = {
+        let _guard = state.audio_lock.lock().await;
+        if my_cancel.is_cancelled() || state.shutdown.is_cancelled() {
+            return;
+        }
+        let old_prev = state.audio_runtime.read().await.prev_sink.clone();
+        restore_audio_routing(old_prev.as_deref()).await;
+
+        if mode == AudioOutputMode::Phone {
+            match setup_phone_sink().await {
+                Ok((prev, _mod_id)) => {
+                    {
+                        let mut rt = state.audio_runtime.write().await;
+                        rt.prev_sink = Some(prev.clone());
+                        rt.mode = mode;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+                        _ = my_cancel.cancelled() => {
+                            restore_audio_routing(Some(&prev)).await;
+                            let mut slot = state.audio_cancel.lock().await;
+                            if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
+                                slot.take();
+                            }
+                            *state.audio_runtime.write().await = AudioRuntimeInfo::default();
+                            return;
+                        }
+                        _ = state.shutdown.cancelled() => {
+                            restore_audio_routing(Some(&prev)).await;
+                            return;
+                        }
+                    }
+                    (PHONE_SINK_NAME.to_owned(), Some(prev), true)
+                }
+                Err(err) => {
+                    warn!("failed setting up phone audio sink: {err}");
+                    let mut slot = state.audio_cancel.lock().await;
+                    if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
+                        slot.take();
+                        *state.audio_runtime.write().await = AudioRuntimeInfo::default();
+                    }
+                    drop(slot);
+                    send_json_error(&mut socket, &err).await;
+                    return;
+                }
+            }
+        } else {
+            let cur_sink = run_pactl(&["get-default-sink"])
+                .await
+                .filter(|s| !s.is_empty() && s != PHONE_SINK_NAME)
+                .unwrap_or_default();
+            if cur_sink.is_empty() {
+                let mut slot = state.audio_cancel.lock().await;
+                if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
+                    slot.take();
+                    *state.audio_runtime.write().await = AudioRuntimeInfo::default();
+                }
+                drop(slot);
+                send_json_error(&mut socket, "Tidak ada output audio laptop aktif").await;
+                return;
+            }
+            {
+                let mut rt = state.audio_runtime.write().await;
+                rt.prev_sink = Some(cur_sink.clone());
+                rt.mode = mode;
+            }
+            (cur_sink.clone(), Some(cur_sink), false)
+        }
+    };
+
+    if my_cancel.is_cancelled() || state.shutdown.is_cancelled() {
+        cleanup_if_latest(&state, my_id, owns_phone_sink, prev_sink.as_deref()).await;
+        return;
     }
 
     let (sample_rate, channels, bitrate_kbps, codec_name) = codec_params(codec);
@@ -433,81 +562,7 @@ async fn handle_audio_stream(
             (codec, sample_rate, channels, bitrate_kbps, codec_name)
         };
 
-    // Set up PipeWire routing atomically under audio_lock (never held during streaming)
-    let (capture_target, prev_sink, owns_phone_sink) = {
-        let _guard = state.audio_lock.lock().await;
-        if my_cancel.is_cancelled() || state.shutdown.is_cancelled() {
-            return;
-        }
-        let old_prev = state.audio_runtime.read().await.prev_sink.clone();
-        restore_audio_routing(old_prev.as_deref()).await;
-
-        if mode == AudioOutputMode::Phone {
-            match setup_phone_sink().await {
-                Ok((prev, _mod_id)) => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(60)) => {}
-                        _ = my_cancel.cancelled() => {
-                            restore_audio_routing(Some(&prev)).await;
-                            let mut slot = state.audio_cancel.lock().await;
-                            if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
-                                slot.take();
-                            }
-                            *state.audio_runtime.write().await = AudioRuntimeInfo::default();
-                            return;
-                        }
-                        _ = state.shutdown.cancelled() => {
-                            restore_audio_routing(Some(&prev)).await;
-                            return;
-                        }
-                    }
-                    // PipeWire native pw-cat expects the sink node name (no `.monitor` suffix) plus stream.capture.sink=true
-                    (PHONE_SINK_NAME.to_owned(), Some(prev), true)
-                }
-                Err(err) => {
-                    warn!("failed setting up phone audio sink: {err}");
-                    let mut slot = state.audio_cancel.lock().await;
-                    if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
-                        slot.take();
-                        *state.audio_runtime.write().await = AudioRuntimeInfo::default();
-                    }
-                    drop(slot);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        socket.send(Message::Text(
-                            format!(r#"{{"error":"{}"}}"#, err.replace('"', "'")).into(),
-                        )),
-                    )
-                    .await;
-                    return;
-                }
-            }
-        } else {
-            let cur_sink = run_pactl(&["get-default-sink"])
-                .await
-                .filter(|s| !s.is_empty() && s != PHONE_SINK_NAME)
-                .unwrap_or_default();
-            if cur_sink.is_empty() {
-                let mut slot = state.audio_cancel.lock().await;
-                if matches!(slot.as_ref(), Some((id, _)) if *id == my_id) {
-                    slot.take();
-                    *state.audio_runtime.write().await = AudioRuntimeInfo::default();
-                }
-                drop(slot);
-                let msg = "Tidak ada output audio laptop aktif";
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    socket.send(Message::Text(format!(r#"{{"error":"{msg}"}}"#).into())),
-                )
-                .await;
-                return;
-            }
-            (cur_sink.clone(), Some(cur_sink), false)
-        }
-    };
-
     let wenv = detect_wayland_env();
-    // Always capture f32le from PipeWire: avoids s16 wrapping distortion when sink volume > 100%
     let pw_args = build_pw_cat_args(&capture_target, actual_sr, actual_ch);
     let mut rec = match Command::new("pw-cat")
         .args(&pw_args)
@@ -522,24 +577,18 @@ async fn handle_audio_stream(
         Err(err) => {
             warn!("failed spawning pw-cat for audio out: {err}");
             cleanup_if_latest(&state, my_id, owns_phone_sink, prev_sink.as_deref()).await;
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                socket.send(Message::Text(
-                    format!(r#"{{"error":"pw-cat error: {err}"}}"#).into(),
-                )),
-            )
-            .await;
+            send_json_error(&mut socket, &format!("pw-cat error: {err}")).await;
             return;
         }
     };
 
     let Some(mut stdout) = rec.stdout.take() else {
         let _ = rec.kill().await;
+        let _ = rec.wait().await;
         cleanup_if_latest(&state, my_id, owns_phone_sink, prev_sink.as_deref()).await;
         return;
     };
 
-    // Only publish runtime info if this session is still the latest active one
     {
         let _guard = state.audio_lock.lock().await;
         let still_current = {
@@ -549,6 +598,7 @@ async fn handle_audio_stream(
         if !still_current || my_cancel.is_cancelled() || state.shutdown.is_cancelled() {
             drop(_guard);
             let _ = rec.kill().await;
+            let _ = rec.wait().await;
             cleanup_if_latest(&state, my_id, owns_phone_sink, prev_sink.as_deref()).await;
             return;
         }
@@ -569,14 +619,22 @@ async fn handle_audio_stream(
     } else {
         "both"
     };
-    let ready_json = format!(
-        r#"{{"status":"ready","mode":"{mode_str}","codec":"{actual_codec_name}","sample_rate":{actual_sr},"channels":{actual_ch},"frame_ms":{FRAME_MS},"bitrate_kbps":{actual_kbps}}}"#
-    );
+    let ready_json = serde_json::json!({
+        "status": "ready",
+        "mode": mode_str,
+        "codec": actual_codec_name,
+        "sample_rate": actual_sr,
+        "channels": actual_ch,
+        "frame_ms": FRAME_MS,
+        "bitrate_kbps": actual_kbps,
+    })
+    .to_string();
     if !matches!(
         tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Text(ready_json.into()))).await,
         Ok(Ok(()))
     ) {
         let _ = rec.kill().await;
+        let _ = rec.wait().await;
         cleanup_if_latest(&state, my_id, owns_phone_sink, prev_sink.as_deref()).await;
         return;
     }
@@ -595,17 +653,37 @@ async fn handle_audio_stream(
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let shutdown = state.shutdown.clone();
+    let mut ping_iv = tokio::time::interval(WS_AUDIO_PING_INTERVAL);
+    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_iv.tick().await;
+    let mut last_client_rx = tokio::time::Instant::now();
     let mut seq: u32 = 0;
 
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = my_cancel.cancelled() => break,
+            _ = ping_iv.tick() => {
+                if last_client_rx.elapsed() > WS_AUDIO_IDLE_TIMEOUT {
+                    warn!("audio out client idle timeout");
+                    break;
+                }
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ws_tx.send(Message::Ping(Bytes::from_static(b"a"))),
+                    ).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
             read_res = stdout.read_exact(&mut read_buf) => {
                 match read_res {
                     Ok(_) => {
                         for (i, chunk) in read_buf.chunks_exact(4).enumerate() {
-                            f32_buf[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            f32_buf[i] = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
                         }
                         let pkt = if let Some(enc) = opus_enc.as_mut() {
                             match enc.encode_float(&f32_buf, frame_samples as c_int, &mut opus_buf) {
@@ -625,7 +703,7 @@ async fn handle_audio_stream(
                         };
                         seq = seq.wrapping_add(1);
                         if !matches!(
-                            tokio::time::timeout(Duration::from_secs(3), ws_tx.send(Message::Binary(pkt))).await,
+                            tokio::time::timeout(Duration::from_secs(2), ws_tx.send(Message::Binary(pkt))).await,
                             Ok(Ok(()))
                         ) {
                             break;
@@ -637,9 +715,13 @@ async fn handle_audio_stream(
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
+                        last_client_rx = tokio::time::Instant::now();
                         if txt.trim() == "stop" {
                             break;
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) => {
+                        last_client_rx = tokio::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
@@ -676,6 +758,14 @@ mod tests {
             .encode_float(&pcm, frame_size as c_int, &mut out)
             .expect("encode opus");
         assert!(n > 10 && n < 600, "unexpected opus packet size: {n}");
+    }
+
+    #[test]
+    fn opus_encoder_rejects_short_pcm_buffer() {
+        let mut enc = OpusEncoder::new(48_000, 2, OPUS_BITRATE_BPS).expect("opus encoder");
+        let pcm = vec![0.0f32; 10];
+        let mut out = vec![0u8; 4000];
+        assert!(enc.encode_float(&pcm, 960, &mut out).is_err());
     }
 
     #[test]
@@ -720,9 +810,7 @@ mod tests {
     #[test]
     fn build_pw_cat_args_targets_sink_monitor_without_suffix() {
         let args = build_pw_cat_args("kuroko_phone_out.monitor", 48_000, 2);
-        let target_idx = args.iter().position(|a| a == "--target").expect("target flag");
-        assert_eq!(args[target_idx + 1], "kuroko_phone_out");
-        assert!(!args[target_idx + 1].ends_with(".monitor"));
+        assert!(args.iter().any(|a| a == "--target=kuroko_phone_out"));
         let prop_idx = args
             .iter()
             .position(|a| a == "--properties")

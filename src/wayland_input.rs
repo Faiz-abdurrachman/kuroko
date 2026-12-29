@@ -3,11 +3,11 @@ use std::{
     fs::OpenOptions,
     io::Write,
     os::fd::AsFd,
-    os::unix::net::UnixStream,
+    os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
-    thread,
-    time::Instant,
+    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tracing::{info, warn};
 use wayland_client::{
@@ -263,6 +263,9 @@ pub fn parse_binary_event(bytes: &[u8]) -> Option<RemoteEvent> {
         }
         0x05 if bytes.len() >= 5 => {
             let evdev_code = u16::from_le_bytes([bytes[1], bytes[2]]) as u32;
+            if evdev_code > 247 {
+                return None;
+            }
             let down = bytes[3] != 0;
             let wire_mods = bytes[4];
             Some(RemoteEvent::Key {
@@ -273,6 +276,9 @@ pub fn parse_binary_event(bytes: &[u8]) -> Option<RemoteEvent> {
         }
         0x06 if bytes.len() >= 6 => {
             let phase = bytes[1];
+            if phase > 2 {
+                return None;
+            }
             let dx = i16::from_le_bytes([bytes[2], bytes[3]]) as f64 / 16.0;
             let dy = i16::from_le_bytes([bytes[4], bytes[5]]) as f64 / 16.0;
             Some(RemoteEvent::WindowDrag { phase, dx, dy })
@@ -394,9 +400,11 @@ struct WaylandDevices {
     start: Instant,
     held_buttons: HashSet<u32>,
     held_keys: HashSet<u32>,
+    wire_depressed: u32,
     depressed_mods: u32,
     locked_mods: u32,
     window_dragging: bool,
+    released: bool,
 }
 
 impl WaylandDevices {
@@ -408,6 +416,8 @@ impl WaylandDevices {
         let sock_path: PathBuf = wenv.xdg_runtime_dir.join(&wl_display);
         let stream = UnixStream::connect(&sock_path)
             .map_err(|e| format!("gagal konek Wayland socket {}: {e}", sock_path.display()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         let conn = Connection::from_socket(stream)
             .map_err(|e| format!("Wayland handshake gagal: {e}"))?;
 
@@ -428,7 +438,6 @@ impl WaylandDevices {
         let pointer = ptr_mgr.create_virtual_pointer(Some(&seat), &qh, ());
         let keyboard = kbd_mgr.create_virtual_keyboard(&seat, &qh, ());
 
-        // Create memory-backed XKB keymap file in $XDG_RUNTIME_DIR (tmpfs) and immediately unlink it
         let keymap_bytes = US_QWERTY_KEYMAP.as_bytes();
         let tmp_name = format!(
             "kuroko-keymap-{}-{}.xkb",
@@ -440,6 +449,7 @@ impl WaylandDevices {
             .create_new(true)
             .read(true)
             .write(true)
+            .mode(0o600)
             .open(&tmp_path)
             .map_err(|e| format!("gagal buat temp keymap: {e}"))?;
         let _ = std::fs::remove_file(&tmp_path);
@@ -463,9 +473,11 @@ impl WaylandDevices {
             start: Instant::now(),
             held_buttons: HashSet::new(),
             held_keys: HashSet::new(),
+            wire_depressed: 0,
             depressed_mods: 0,
             locked_mods: 0,
             window_dragging: false,
+            released: false,
         })
     }
 
@@ -479,12 +491,30 @@ impl WaylandDevices {
             .map_err(|e| format!("Wayland flush gagal: {e}"))
     }
 
+    fn held_key_mods(&self) -> u32 {
+        let mut mask = 0u32;
+        for &code in &self.held_keys {
+            if let Some(bit) = modifier_bit_for_key(code) {
+                mask |= bit;
+            }
+        }
+        if self.window_dragging {
+            mask |= XKB_MOD_SUPER;
+        }
+        mask
+    }
+
     fn set_modifiers(&mut self, depressed: u32, locked: u32) {
         if self.depressed_mods != depressed || self.locked_mods != locked {
             self.depressed_mods = depressed;
             self.locked_mods = locked;
             self.keyboard.modifiers(depressed, 0, locked, 0);
         }
+    }
+
+    fn sync_effective_modifiers(&mut self, locked: u32) {
+        let effective = self.wire_depressed | self.held_key_mods();
+        self.set_modifiers(effective, locked);
     }
 
     fn handle_event(&mut self, ev: RemoteEvent) -> Result<(), String> {
@@ -543,9 +573,10 @@ impl WaylandDevices {
                 down,
                 wire_mods,
             } => {
+                let (wire_dep, wire_loc) = wire_mods_to_xkb(wire_mods);
+                self.wire_depressed = wire_dep;
                 if evdev_code == 0 {
-                    let (dep, loc) = wire_mods_to_xkb(wire_mods);
-                    self.set_modifiers(dep, loc);
+                    self.sync_effective_modifiers(wire_loc);
                 } else {
                     if down {
                         self.held_keys.insert(evdev_code);
@@ -553,19 +584,12 @@ impl WaylandDevices {
                         self.held_keys.remove(&evdev_code);
                     }
                     self.keyboard.key(t, evdev_code, u32::from(down));
-
-                    // Synchronize modifiers immediately after modifier keys or explicit wire bitmask
-                    if wire_mods != 0 || modifier_bit_for_key(evdev_code).is_some() || evdev_code == KEY_CAPSLOCK {
-                        let (mut dep, loc) = wire_mods_to_xkb(wire_mods);
-                        if let Some(bit) = modifier_bit_for_key(evdev_code) {
-                            if down {
-                                dep |= bit;
-                            } else {
-                                dep &= !bit;
-                            }
-                        }
-                        self.set_modifiers(dep, loc);
-                    }
+                    let next_locked = if evdev_code == KEY_CAPSLOCK {
+                        wire_loc
+                    } else {
+                        self.locked_mods | wire_loc
+                    };
+                    self.sync_effective_modifiers(next_locked);
                 }
             }
             RemoteEvent::WindowDrag { phase, dx, dy } => match phase {
@@ -574,7 +598,7 @@ impl WaylandDevices {
                         self.window_dragging = true;
                         self.held_keys.insert(KEY_LEFTMETA);
                         self.keyboard.key(t, KEY_LEFTMETA, 1);
-                        self.set_modifiers(self.depressed_mods | XKB_MOD_SUPER, self.locked_mods);
+                        self.sync_effective_modifiers(self.locked_mods);
                         self.held_buttons.insert(BTN_LEFT);
                         self.pointer.button(t, BTN_LEFT, ButtonState::Pressed);
                         self.pointer.frame();
@@ -589,17 +613,20 @@ impl WaylandDevices {
                 _ => {
                     if self.window_dragging {
                         self.window_dragging = false;
-                        self.held_buttons.remove(&BTN_LEFT);
-                        self.pointer.button(t, BTN_LEFT, ButtonState::Released);
-                        self.pointer.frame();
-                        self.held_keys.remove(&KEY_LEFTMETA);
-                        self.keyboard.key(t, KEY_LEFTMETA, 0);
-                        self.set_modifiers(self.depressed_mods & !XKB_MOD_SUPER, self.locked_mods);
+                        if self.held_buttons.remove(&BTN_LEFT) {
+                            self.pointer.button(t, BTN_LEFT, ButtonState::Released);
+                            self.pointer.frame();
+                        }
+                        if self.held_keys.remove(&KEY_LEFTMETA) {
+                            self.keyboard.key(t, KEY_LEFTMETA, 0);
+                        }
+                        self.sync_effective_modifiers(self.locked_mods);
                     }
                 }
             },
             RemoteEvent::ReleaseAll => {
                 self.release_all();
+                self.released = false;
             }
             RemoteEvent::Shutdown => {
                 self.release_all();
@@ -609,23 +636,33 @@ impl WaylandDevices {
     }
 
     fn release_all(&mut self) {
+        if self.released {
+            return;
+        }
         let t = self.ts();
         let btns: Vec<u32> = self.held_buttons.drain().collect();
-        for b in btns {
-            self.pointer.button(t, b, ButtonState::Released);
+        let had_btn = !btns.is_empty() || self.window_dragging;
+        for b in &btns {
+            self.pointer.button(t, *b, ButtonState::Released);
         }
         if self.window_dragging {
             self.window_dragging = false;
-            self.pointer.button(t, BTN_LEFT, ButtonState::Released);
+            if !btns.contains(&BTN_LEFT) {
+                self.pointer.button(t, BTN_LEFT, ButtonState::Released);
+            }
         }
-        self.pointer.frame();
+        if had_btn {
+            self.pointer.frame();
+        }
 
         let keys: Vec<u32> = self.held_keys.drain().collect();
         for k in keys {
             self.keyboard.key(t, k, 0);
         }
+        self.wire_depressed = 0;
         self.set_modifiers(0, 0);
         let _ = self.flush();
+        self.released = true;
     }
 }
 
@@ -640,15 +677,16 @@ impl Drop for WaylandDevices {
 
 /// Handle to a dedicated OS thread driving a virtual Wayland touchpad + keyboard for a remote session.
 pub struct RemoteSession {
-    tx: Sender<RemoteEvent>,
+    tx: SyncSender<RemoteEvent>,
+    join: Option<JoinHandle<()>>,
 }
 
 impl RemoteSession {
     pub fn spawn() -> Result<Self, String> {
-        let (tx, rx): (Sender<RemoteEvent>, Receiver<RemoteEvent>) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (tx, rx): (SyncSender<RemoteEvent>, Receiver<RemoteEvent>) = mpsc::sync_channel(1024);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
-        thread::Builder::new()
+        let join = thread::Builder::new()
             .name("kuroko-wl-input".to_owned())
             .spawn(move || {
                 let mut dev = match WaylandDevices::connect() {
@@ -675,21 +713,37 @@ impl RemoteSession {
             })
             .map_err(|e| format!("gagal spawn thread Wayland input: {e}"))?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("Wayland input thread berhenti saat inisialisasi".to_owned()),
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                tx,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => Err("Wayland input timeout saat inisialisasi".to_owned()),
         }
     }
 
     pub fn send(&self, ev: RemoteEvent) -> bool {
-        self.tx.send(ev).is_ok()
+        let droppable = matches!(ev, RemoteEvent::Move { .. } | RemoteEvent::Scroll { .. });
+        match self.tx.try_send(ev) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) if droppable => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => false,
+        }
     }
 }
 
 impl Drop for RemoteSession {
     fn drop(&mut self) {
-        let _ = self.tx.send(RemoteEvent::Shutdown);
+        if self.tx.try_send(RemoteEvent::Shutdown).is_ok()
+            && let Some(join) = self.join.take()
+        {
+            let _ = join.join();
+        }
     }
 }
 

@@ -159,7 +159,12 @@ pub async fn run_hyprctl(args: &[&str]) -> Result<String, AppError> {
         cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
     }
 
-    let out = cmd.output().await?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        cmd.kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("hyprctl timed out".to_owned()))??;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -291,7 +296,7 @@ fn pick_window_on_workspace(
 }
 
 /// Resolve the target window for keyboard/window actions without stealing laptop focus in Dual mode.
-async fn resolve_target_window(
+pub(crate) async fn resolve_target_window(
     vmon: Option<&MonitorInfo>,
 ) -> Option<HyprClientRaw> {
     if let Some(vm) = vmon {
@@ -379,11 +384,20 @@ pub async fn clamp_floating_windows() {
 /// Move workspace `target_ws` onto `kuroko-phone` and activate it atomically without stealing laptop focus or warping the cursor.
 pub async fn switch_phone_workspace(target_ws: i32) -> Result<(), AppError> {
     let (monitors, ws_list) = tokio::join!(read_monitors(), read_workspaces_raw());
-    let primary_name = pick_primary_monitor(&monitors)
+    let primary = pick_primary_monitor(&monitors);
+    if let Some(pm) = primary
+        && pm.active_ws == target_ws
+    {
+        return Err(AppError::BadRequest(format!(
+            "WS {target_ws} sedang dipakai Laptop"
+        )));
+    }
+    let primary_name = primary
         .map(|m| m.name.clone())
         .unwrap_or_else(|| "eDP-1".to_owned());
     let ws_exists = ws_list.iter().any(|w| w.id == target_ws);
     let orig_no_warps = read_no_warps().await;
+    let restore_cmd = no_warps_restore_cmd(orig_no_warps);
 
     let move_cmd = if ws_exists {
         format!("dispatch moveworkspacetomonitor {target_ws} {VIRTUAL_OUTPUT_NAME} ; ")
@@ -391,10 +405,12 @@ pub async fn switch_phone_workspace(target_ws: i32) -> Result<(), AppError> {
         String::new()
     };
     let batch = format!(
-        "keyword cursor:no_warps true ; {move_cmd}dispatch focusmonitor {VIRTUAL_OUTPUT_NAME} ; dispatch workspace {target_ws} ; dispatch focusmonitor {primary_name} ; {}",
-        no_warps_restore_cmd(orig_no_warps)
+        "keyword cursor:no_warps true ; {move_cmd}dispatch focusmonitor {VIRTUAL_OUTPUT_NAME} ; dispatch workspace {target_ws} ; dispatch focusmonitor {primary_name} ; {restore_cmd}"
     );
-    run_hyprctl(&["--batch", &batch]).await?;
+    if let Err(err) = run_hyprctl(&["--batch", &batch]).await {
+        let _ = run_hyprctl(&["keyword", "cursor:no_warps", if orig_no_warps { "true" } else { "false" }]).await;
+        return Err(err);
+    }
     clamp_floating_windows().await;
     Ok(())
 }
@@ -756,13 +772,21 @@ async fn run_on_window_preserving_laptop(
 }
 
 fn is_dangerous_bind(b: &HyprBindRaw) -> bool {
+    let disp = b.dispatcher.to_lowercase();
     let desc = b.description.to_lowercase();
     let arg = b.arg.to_lowercase();
-    desc.contains("kill hyprland")
+    disp == "exit"
+        || desc.contains("kill hyprland")
         || desc.contains("logout")
         || arg.contains("logout")
         || arg.contains("poweroff")
         || arg.contains("reboot")
+        || arg.contains("shutdown")
+        || arg.contains("halt")
+        || arg.contains("suspend")
+        || arg.contains("hibernate")
+        || arg.contains("terminate-session")
+        || arg.contains("terminate-user")
 }
 
 fn is_terminal_class(class: &str) -> bool {
@@ -774,6 +798,12 @@ fn is_terminal_class(class: &str) -> bool {
             | "ghostty"
             | "org.wezfurlong.wezterm"
             | "com.mitchellh.ghostty"
+            | "xterm"
+            | "konsole"
+            | "gnome-terminal"
+            | "st-256color"
+            | "rio"
+            | "xfce4-terminal"
     )
 }
 
@@ -814,6 +844,7 @@ pub async fn run_action(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<HyprActionPayload>,
 ) -> Result<Json<HyprActionResponse>, AppError> {
+    let _op = state.vnc_op_lock.lock().await;
     let monitors = read_monitors().await;
     let vmon = find_virtual_monitor(&monitors).cloned();
     let pmon = pick_primary_monitor(&monitors).cloned();
@@ -994,6 +1025,15 @@ pub async fn run_action(
                 let laptop_ws = pmon.as_ref().map(|m| m.active_ws).unwrap_or(-1);
                 if let Some(win) = resolve_target_window(Some(vm)).await {
                     let app_name = format_window_label(&win.class, &win.title);
+                    if num == laptop_ws && (win.fullscreen != 0 || win.fullscreen_client != 0) {
+                        let _ = run_on_window_preserving_laptop(
+                            pmon.as_ref(),
+                            &win.address,
+                            "fullscreenstate",
+                            Some("0 0"),
+                        )
+                        .await;
+                    }
                     let move_spec = format!("{num},address:{}", win.address);
                     run_hyprctl(&["dispatch", "movetoworkspacesilent", &move_spec]).await?;
                     if num == laptop_ws {
@@ -1086,21 +1126,28 @@ pub async fn run_action(
             "Fullscreen".to_owned()
         }
         "fake_fullscreen" => {
-            let win = resolve_target_window(vmon.as_ref()).await.unwrap_or_default();
-            let target = if win.fullscreen == 0 && win.fullscreen_client == 2 {
-                "0 0"
+            if let Some(vm) = &vmon {
+                if let Some(win) = resolve_target_window(Some(vm)).await {
+                    let target = if win.fullscreen == 0 && win.fullscreen_client == 2 {
+                        "0 0"
+                    } else {
+                        "0 2"
+                    };
+                    run_on_window_preserving_laptop(
+                        pmon.as_ref(),
+                        &win.address,
+                        "fullscreenstate",
+                        Some(target),
+                    )
+                    .await?;
+                }
             } else {
-                "0 2"
-            };
-            if vmon.is_some() && !win.address.is_empty() {
-                run_on_window_preserving_laptop(
-                    pmon.as_ref(),
-                    &win.address,
-                    "fullscreenstate",
-                    Some(target),
-                )
-                .await?;
-            } else {
+                let win = resolve_target_window(None).await.unwrap_or_default();
+                let target = if win.fullscreen == 0 && win.fullscreen_client == 2 {
+                    "0 0"
+                } else {
+                    "0 2"
+                };
                 run_hyprctl(&["dispatch", "fullscreenstate", target]).await?;
             }
             "Fullscreen dalam window".to_owned()
@@ -1258,16 +1305,41 @@ pub async fn run_action(
                 .env("XDG_RUNTIME_DIR", &wenv.xdg_runtime_dir)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
             if let Some(wd) = &wenv.wayland_display {
                 copy_cmd.env("WAYLAND_DISPLAY", wd);
             }
-            let mut child = copy_cmd.spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(text.as_bytes()).await;
+            let mut child = copy_cmd
+                .spawn()
+                .map_err(|e| AppError::Internal(format!("wl-copy unavailable: {e}")))?;
+            let copy_res = tokio::time::timeout(Duration::from_secs(2), async {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    stdin.write_all(text.as_bytes()).await?;
+                    drop(stdin);
+                }
+                child.wait().await
+            })
+            .await;
+            match copy_res {
+                Ok(Ok(status)) if status.success() => {}
+                Ok(Ok(status)) => {
+                    return Err(AppError::Internal(format!(
+                        "wl-copy failed (status={status})"
+                    )));
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(AppError::Internal(format!("wl-copy write failed: {e}")));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(AppError::Internal("wl-copy timed out".to_owned()));
+                }
             }
-            let _ = child.wait().await;
 
             if let Some(win) = resolve_target_window(vmon.as_ref()).await {
                 let paste_chord = if is_terminal_class(&win.class) {
@@ -1276,7 +1348,7 @@ pub async fn run_action(
                     format!("CTRL, V, address:{}", win.address)
                 };
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                let _ = run_hyprctl(&["dispatch", "sendshortcut", &paste_chord]).await;
+                run_hyprctl(&["dispatch", "sendshortcut", &paste_chord]).await?;
                 "Terkirim ke layar".to_owned()
             } else {
                 "Tidak ada window aktif".to_owned()

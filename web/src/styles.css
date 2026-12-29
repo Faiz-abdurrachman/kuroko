@@ -2065,28 +2065,105 @@ body.cinema-mode.force-landscape .cinema-pill {
   background: rgba(255, 255, 255, 0.16);
 }
 
-.cinema-pill-btn svg {
-  width: 14px;
-  height: 14px;
+.cinema-fab {
+  display: none;
+  position: absolute;
+  bottom: calc(16px + var(--safe-bottom));
+  z-index: 95;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(14, 16, 20, 0.78);
+  color: #eef1f6;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.9;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.1s ease, background 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+}
+
+body.cinema-mode .cinema-fab {
+  display: inline-flex;
+}
+
+.cinema-fab:active {
+  transform: scale(0.93);
+  opacity: 1;
+}
+
+.cinema-fab-mic {
+  left: calc(16px + var(--safe-left));
+}
+
+.cinema-fab-mic svg {
+  width: 21px;
+  height: 21px;
   stroke: currentColor;
   fill: none;
   stroke-width: 2;
 }
 
-.cinema-pill-btn.mic {
-  padding: 0 8px;
-}
-
-.cinema-pill-btn.recording {
+.cinema-fab-mic.recording {
   background: #dc2626;
+  border-color: rgba(255, 255, 255, 0.34);
   color: #fff;
+  opacity: 1;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.3), 0 6px 20px rgba(0, 0, 0, 0.45);
 }
 
-.cinema-pill-btn.enter {
-  background: rgba(238, 241, 246, 0.18);
+.cinema-fab-enter {
+  right: calc(16px + var(--safe-right));
+  background: rgba(24, 28, 36, 0.84);
+  border-color: rgba(255, 255, 255, 0.28);
   color: #fff;
-  min-width: 34px;
-  font-size: 13.5px;
+  font-family: var(--sans);
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .cinema-fab {
+    bottom: calc(12px + var(--safe-bottom));
+    width: 48px;
+    height: 48px;
+  }
+}
+
+body.cinema-mode.force-landscape .cinema-fab {
+  bottom: calc(12px + var(--safe-left));
+  width: 48px;
+  height: 48px;
+}
+
+body.cinema-mode.force-landscape .cinema-fab-mic {
+  left: calc(14px + var(--safe-top));
+}
+
+body.cinema-mode.force-landscape .cinema-fab-enter {
+  right: calc(14px + var(--safe-bottom));
+}
+
+/* Hide floating corner buttons while any soft or virtual laptop keyboard is visible */
+body.cinema-mode.kbd-open .cinema-fab,
+body.cinema-mode:has(#panel-term.active .laptop-kbd.term-kbd:not(.hidden)) .cinema-fab,
+body.cinema-mode:has(#panel-remote.active .remote-kbd-wrap:not(.hidden)) .cinema-fab,
+body.cinema-mode:has(#panel-screen.active .laptop-kbd:not(.hidden)) .cinema-fab {
+  display: none;
+}
+
+body.cinema-mode .remote-pad-hint {
+  left: 78px;
+  right: 78px;
+  bottom: 16px;
 }
 
 body.cinema-mode .topbar,

@@ -379,6 +379,8 @@ function renderShell(): void {
         </div>
       </header>
       <div id="cinema-pill" class="cinema-pill" role="toolbar" aria-label="Kontrol Fullscreen"></div>
+      <button id="cinema-fab-mic" type="button" class="cinema-fab cinema-fab-mic" title="Rekam suara ke agy (VN)" aria-label="Rekam suara ke agy (VN)">${MIC_SVG}</button>
+      <button id="cinema-fab-enter" type="button" class="cinema-fab cinema-fab-enter" title="Enter" aria-label="Enter">↵</button>
       <main class="workspace">
         <section class="panel${activeTab === 'screen' ? ' active' : ''}" id="panel-screen" role="tabpanel"></section>
         <section class="panel${activeTab === 'term' ? ' active' : ''}" id="panel-term" role="tabpanel"></section>
@@ -393,10 +395,35 @@ function renderShell(): void {
   const rotateBtn = document.getElementById('top-rotate') as HTMLButtonElement;
   const cinemaBtn = document.getElementById('top-cinema') as HTMLButtonElement;
   const cinemaPillEl = document.getElementById('cinema-pill') as HTMLElement;
+  const cinemaMicBtn = document.getElementById('cinema-fab-mic') as HTMLButtonElement;
+  const cinemaEnterBtn = document.getElementById('cinema-fab-enter') as HTMLButtonElement;
   const tabBtns = appEl.querySelectorAll<HTMLButtonElement>('.tab-btn');
 
-  let cinemaMicBtnEl: HTMLButtonElement | null = null;
   let micRecording = false;
+
+  const stopFabTouchLeak = (btn: HTMLButtonElement) => {
+    for (const ev of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown'] as const) {
+      btn.addEventListener(ev, (e) => e.stopPropagation(), { passive: true });
+    }
+  };
+  stopFabTouchLeak(cinemaMicBtn);
+  stopFabTouchLeak(cinemaEnterBtn);
+
+  cinemaMicBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (activeTab === 'screen') screenCtrl?.toggleMic();
+    else if (activeTab === 'term') termCtrl?.toggleVirtualMic();
+    else remoteCtrl?.toggleMic();
+    wakeCinemaPill();
+  });
+
+  cinemaEnterBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (activeTab === 'screen') screenCtrl?.sendEnter();
+    else if (activeTab === 'term') termCtrl?.sendEnter();
+    else remoteCtrl?.sendEnter();
+    wakeCinemaPill();
+  });
 
   function wakeCinemaPill(): void {
     cinemaPillEl.classList.remove('dimmed');
@@ -410,13 +437,11 @@ function renderShell(): void {
 
   function syncCinemaMic(active: boolean): void {
     micRecording = active;
-    if (cinemaMicBtnEl) {
-      cinemaMicBtnEl.classList.toggle('recording', active);
-      cinemaMicBtnEl.innerHTML = active ? STOP_SVG : MIC_SVG;
-      const label = active ? 'Hentikan rekam suara agy' : 'Rekam suara ke agy (VN)';
-      cinemaMicBtnEl.title = label;
-      cinemaMicBtnEl.setAttribute('aria-label', label);
-    }
+    cinemaMicBtn.classList.toggle('recording', active);
+    cinemaMicBtn.innerHTML = active ? STOP_SVG : MIC_SVG;
+    const label = active ? 'Hentikan rekam suara agy' : 'Rekam suara ke agy (VN)';
+    cinemaMicBtn.title = label;
+    cinemaMicBtn.setAttribute('aria-label', label);
     wakeCinemaPill();
   }
 
@@ -436,12 +461,13 @@ function renderShell(): void {
 
   function renderCinemaPill(): void {
     cinemaPillEl.innerHTML = '';
-    micRecording =
+    const activeRec =
       activeTab === 'screen'
         ? (screenCtrl?.isMicRecording() ?? false)
         : activeTab === 'term'
           ? (termCtrl?.isVirtualMicRecording() ?? false)
           : (remoteCtrl?.isMicRecording() ?? false);
+    syncCinemaMic(activeRec);
 
     const exitBtn = document.createElement('button');
     exitBtn.type = 'button';
@@ -458,37 +484,6 @@ function renderShell(): void {
       exitCinemaMode();
     });
     cinemaPillEl.appendChild(exitBtn);
-
-    const micBtn = document.createElement('button');
-    micBtn.type = 'button';
-    micBtn.className = `cinema-pill-btn mic${micRecording ? ' recording' : ''}`;
-    micBtn.innerHTML = micRecording ? STOP_SVG : MIC_SVG;
-    const micLabel = micRecording ? 'Hentikan rekam suara agy' : 'Rekam suara ke agy (VN)';
-    micBtn.title = micLabel;
-    micBtn.setAttribute('aria-label', micLabel);
-    micBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (activeTab === 'screen') screenCtrl?.toggleMic();
-      else if (activeTab === 'term') termCtrl?.toggleVirtualMic();
-      else remoteCtrl?.toggleMic();
-      wakeCinemaPill();
-    });
-    cinemaMicBtnEl = micBtn;
-
-    const enterBtn = document.createElement('button');
-    enterBtn.type = 'button';
-    enterBtn.className = 'cinema-pill-btn enter';
-    enterBtn.textContent = '↵';
-    enterBtn.title = 'Enter';
-    enterBtn.setAttribute('aria-label', 'Enter');
-    enterBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (activeTab === 'screen') screenCtrl?.sendEnter();
-      else if (activeTab === 'term') termCtrl?.sendEnter();
-      else remoteCtrl?.sendEnter();
-      wakeCinemaPill();
-    });
-    cinemaPillEl.append(micBtn, enterBtn);
 
     if (activeTab === 'screen') {
       const fitMode = screenCtrl?.getFitMode() ?? 'fit';

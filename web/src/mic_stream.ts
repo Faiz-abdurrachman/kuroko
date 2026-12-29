@@ -97,6 +97,7 @@ export function createVirtualMicStreamer(): VirtualMicStreamer {
   let sourceNode: MediaStreamAudioSourceNode | null = null;
   let stateCb: ((active: boolean) => void) | null = null;
   let closeTimer: number | null = null;
+  let pendingCloseWs: WebSocket | null = null;
   const downsampler = new Int16Downsampler();
 
   const onVisibilityChange = () => {
@@ -119,6 +120,15 @@ export function createVirtualMicStreamer(): VirtualMicStreamer {
     if (closeTimer !== null) {
       window.clearTimeout(closeTimer);
       closeTimer = null;
+    }
+    if (pendingCloseWs) {
+      const old = pendingCloseWs;
+      pendingCloseWs = null;
+      try {
+        old.close();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -180,8 +190,10 @@ export function createVirtualMicStreamer(): VirtualMicStreamer {
         } catch {
           // ignore
         }
+        pendingCloseWs = ws;
         closeTimer = window.setTimeout(() => {
           closeTimer = null;
+          pendingCloseWs = null;
           try {
             ws.close();
           } catch {

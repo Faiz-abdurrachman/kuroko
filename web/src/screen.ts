@@ -769,6 +769,8 @@ export function createScreenPanel(opts: {
     reconnectAttempt = 0;
     stopAllRepeats();
     virtualMic.stop();
+    window.clearTimeout(pendingEnterTimer);
+    pendingEnterTimer = undefined;
     laptopKbd?.resetModifiers();
     resetTrackpadFn?.();
     closeLaptopKbdFn?.();
@@ -1049,18 +1051,48 @@ export function createScreenPanel(opts: {
     }
   }
 
+  let pendingEnterTimer: number | undefined;
+
+  function syncMicButton(active: boolean): void {
+    micBtnEl?.classList.toggle('recording', active);
+    if (micBtnEl) micBtnEl.innerHTML = active ? STOP_SVG : MIC_SVG;
+    opts.onMicChange?.(active);
+  }
+
+  function fireEnterNow(): void {
+    if (displayMode === 'dual') {
+      void dispatchHypr('send_key', 'Return');
+    } else {
+      sendVncKey(0xff0d, 'Enter', 'Return');
+    }
+    showToast('Enter ↵');
+  }
+
+  function sendEnterWithMicStop(): void {
+    if (virtualMic.isActive()) {
+      virtualMic.stop();
+      syncMicButton(false);
+      showToast('Stop mic → Enter ↵');
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = window.setTimeout(() => {
+        pendingEnterTimer = undefined;
+        fireEnterNow();
+      }, 700);
+      return;
+    }
+    if (pendingEnterTimer !== undefined) {
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = undefined;
+    }
+    fireEnterNow();
+  }
+
   async function sendTextToScreen(sendBtn?: HTMLButtonElement): Promise<void> {
     if (!typeInputEl) return;
     const text = typeInputEl.value.trim();
 
     if (!text) {
-      if (displayMode === 'dual') {
-        const res = await dispatchHypr('send_key', 'Return');
-        if (res) showToast('Enter ↵');
-      } else {
-        sendVncKey(0xff0d, 'Enter', 'Return');
-        showToast('Enter ↵');
-      }
+      sendEnterWithMicStop();
       return;
     }
 
@@ -1782,12 +1814,7 @@ export function createScreenPanel(opts: {
       return virtualMic.isActive();
     },
     sendEnter() {
-      if (displayMode === 'dual') {
-        void dispatchHypr('send_key', 'Return');
-      } else {
-        sendVncKey(0xff0d, 'Enter', 'Return');
-      }
-      showToast('Enter ↵');
+      sendEnterWithMicStop();
     },
     updateWorkspaces(activeId, list, dualActive, nextLaptopWs, nextLaptopTitle, nextPhoneTitle) {
       applyHyprState(activeId, list, dualActive, nextLaptopWs, nextLaptopTitle, nextPhoneTitle);

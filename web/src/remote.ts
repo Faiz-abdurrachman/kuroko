@@ -721,12 +721,37 @@ export function createRemotePanel(opts: {
     }
   }
 
+  let pendingEnterTimer: number | undefined;
+
+  function fireEnterNow(): void {
+    sendRawKey('Enter', true);
+    window.setTimeout(() => sendRawKey('Enter', false), 35);
+  }
+
+  function sendEnterWithMicStop(): void {
+    if (virtualMic.isActive()) {
+      virtualMic.stop();
+      syncMicButtons(false);
+      showToast('Stop mic → Enter ↵');
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = window.setTimeout(() => {
+        pendingEnterTimer = undefined;
+        fireEnterNow();
+      }, 700);
+      return;
+    }
+    if (pendingEnterTimer !== undefined) {
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = undefined;
+    }
+    fireEnterNow();
+  }
+
   async function sendTextOrEnter(sendBtn?: HTMLButtonElement): Promise<void> {
     if (!typeInputEl) return;
     const text = typeInputEl.value.trim();
     if (!text) {
-      sendRawKey('Enter', true);
-      window.setTimeout(() => sendRawKey('Enter', false), 35);
+      sendEnterWithMicStop();
       return;
     }
     if (sendBtn) sendBtn.disabled = true;
@@ -2229,6 +2254,8 @@ export function createRemotePanel(opts: {
       stopAllHolds();
       resetGestureFn?.();
       virtualMic.stop();
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = undefined;
       laptopKbd?.resetModifiers();
       settingsBackdropEl?.classList.add('hidden');
       disconnectWs();
@@ -2245,8 +2272,7 @@ export function createRemotePanel(opts: {
     toggleMic,
     isMicRecording: () => virtualMic.isActive(),
     sendEnter() {
-      sendRawKey('Enter', true);
-      window.setTimeout(() => sendRawKey('Enter', false), 35);
+      sendEnterWithMicStop();
     },
     updateWorkspaces(activeId, list) {
       activeWs = activeId;

@@ -1405,6 +1405,7 @@ export function createTerminalPanel(opts: {
 
   let virtualMic: VirtualMicStreamer | null = null;
   let virtualMicLoad: Promise<VirtualMicStreamer> | null = null;
+  let pendingEnterTimer: number | undefined;
 
   function ensureVirtualMic(): Promise<VirtualMicStreamer> {
     if (virtualMic) return Promise.resolve(virtualMic);
@@ -1431,10 +1432,29 @@ export function createTerminalPanel(opts: {
       .catch(() => showToast('Gagal memuat modul mic'));
   }
 
-  function sendEnter(): void {
+  function fireEnterNow(): void {
     if (!sendRaw('\r')) {
       showToast('Terminal terputus — coba lagi sebentar');
     }
+  }
+
+  function sendEnter(): void {
+    if (virtualMic?.isActive()) {
+      virtualMic.stop();
+      opts.onMicChange?.(false);
+      showToast('Stop mic → Enter ↵');
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = window.setTimeout(() => {
+        pendingEnterTimer = undefined;
+        fireEnterNow();
+      }, 700);
+      return;
+    }
+    if (pendingEnterTimer !== undefined) {
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = undefined;
+    }
+    fireEnterNow();
   }
 
   return {
@@ -1463,6 +1483,8 @@ export function createTerminalPanel(opts: {
     },
     onDeactivate() {
       termActive = false;
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = undefined;
       opts.voice.stop();
       virtualMic?.stop();
       stopAllRepeats();
@@ -1486,15 +1508,17 @@ export function createTerminalPanel(opts: {
       popoverBackdropEl?.classList.toggle('hidden');
     },
     getCurrentSession: () => currentSession,
+    toggleLaptopKbd,
     focusPrompt() {
       if (laptopKbd?.isVisible()) closeLaptopKbd();
       if (!promptInputEl) return;
       document.body.classList.add('kbd-open');
       promptInputEl.focus();
     },
-    toggleLaptopKbd,
     destroy() {
       termActive = false;
+      window.clearTimeout(pendingEnterTimer);
+      pendingEnterTimer = undefined;
       opts.voice.stop();
       virtualMic?.stop();
       stopAllRepeats();

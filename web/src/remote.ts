@@ -831,6 +831,28 @@ export function createRemotePanel(opts: {
     let lastThreeDir: -1 | 0 | 1 = 0;
     let pinchAccum = 0;
     const prevTouches = new Map<number, [number, number]>();
+    let recentDeltas: Array<{ ts: number; dx: number; dy: number }> = [];
+
+    const pushRecentDelta = (now: number, dx: number, dy: number): void => {
+      recentDeltas.push({ ts: now, dx, dy });
+      const cutoff = now - 160;
+      while (recentDeltas.length > 0 && recentDeltas[0].ts < cutoff) {
+        recentDeltas.shift();
+      }
+    };
+
+    const sumRecentDeltas = (now: number): [number, number] => {
+      const cutoff = now - 160;
+      let sx = 0;
+      let sy = 0;
+      for (let i = 0; i < recentDeltas.length; i++) {
+        if (recentDeltas[i].ts >= cutoff) {
+          sx += recentDeltas[i].dx;
+          sy += recentDeltas[i].dy;
+        }
+      }
+      return [sx, sy];
+    };
 
     const getCenter = (touches: TouchList): [number, number] => {
       let sx = 0;
@@ -868,14 +890,18 @@ export function createRemotePanel(opts: {
       }
     };
 
-    const tryFireThreeFingerSwipe = (isRelease: boolean, now = performance.now()): boolean => {
+    const tryFireThreeFingerSwipe = (
+      isRelease: boolean,
+      now = performance.now(),
+      horizOnly = false,
+    ): boolean => {
       if (threeMode === 'vert') return true;
       const hThresh = isRelease ? 18 : 22;
       const vThresh = isRelease ? 28 : 34;
       const absX = Math.abs(threeAccX);
       const absY = Math.abs(threeAccY);
 
-      if (absX >= hThresh && (threeMode === 'horiz' || absX >= absY * 0.95)) {
+      if (absX >= hThresh && (threeMode === 'horiz' || absX >= absY * (horizOnly ? 1.15 : 0.95))) {
         const dir: -1 | 1 = threeAccX < 0 ? 1 : -1;
         const cooldownMs = lastThreeDir !== 0 && dir !== lastThreeDir ? 140 : 260;
         if (lastThreeSwipeTs > 0 && now - lastThreeSwipeTs < cooldownMs) {
@@ -889,6 +915,7 @@ export function createRemotePanel(opts: {
         lastThreeDir = dir;
         threeAccX = 0;
         threeAccY = 0;
+        recentDeltas = [];
         try {
           navigator.vibrate?.(10);
         } catch {
@@ -904,11 +931,12 @@ export function createRemotePanel(opts: {
         return true;
       }
 
-      if (threeMode === 'none' && !multiFired && absY >= vThresh && absY > absX * 1.25) {
+      if (!horizOnly && threeMode === 'none' && !multiFired && absY >= vThresh && absY > absX * 1.25) {
         multiFired = true;
         threeMode = 'vert';
         threeAccX = 0;
         threeAccY = 0;
+        recentDeltas = [];
         if (threeAccY < 0) {
           flashPill('3F ↑ App Launcher');
           void dispatchHypr('app_launcher');
@@ -952,6 +980,7 @@ export function createRemotePanel(opts: {
       lastThreeDir = 0;
       pinchAccum = 0;
       prevTouches.clear();
+      recentDeltas = [];
       hidePill();
     };
     resetGestureFn = resetGestureState;
@@ -997,6 +1026,7 @@ export function createRemotePanel(opts: {
           lastThreeSwipeTs = 0;
           lastThreeDir = 0;
           pinchAccum = 0;
+          recentDeltas = [];
 
           if (now - lastTapTs < 270) {
             oneDragging = true;
@@ -1026,14 +1056,19 @@ export function createRemotePanel(opts: {
             lastScrollVx = 0;
             lastScrollVy = 0;
           } else if (prevPeak < 3 && peakFingers === 3) {
+            // Preserve the initial horizontal drag made while the 3rd finger was landing mid-flick
+            const [rx, ry] = sumRecentDeltas(now);
+            const carry = Math.abs(rx) >= Math.abs(ry) * 1.15;
             twoMode = 'none';
             multiFired = false;
-            threeAccX = 0;
-            threeAccY = 0;
             threeMode = 'none';
             lastThreeSwipeTs = 0;
             lastThreeDir = 0;
-            flashPill('3 Jari', true);
+            threeAccX = carry ? rx : 0;
+            threeAccY = carry ? ry : 0;
+            if (!tryFireThreeFingerSwipe(false, now, true)) {
+              flashPill('3 Jari', true);
+            }
           } else if (prevPeak < 4 && peakFingers >= 4) {
             twoMode = 'none';
             flashPill('4 Jari', true);
@@ -1061,6 +1096,9 @@ export function createRemotePanel(opts: {
 
         const [dx, dy] = mapDelta(rawDx, rawDy);
         totalTravel += Math.hypot(dx, dy);
+        if (peakFingers < 3) {
+          pushRecentDelta(now, dx, dy);
+        }
 
         if (peakFingers === 1 && count === 1) {
           const speed = Math.hypot(dx, dy);
@@ -1241,6 +1279,7 @@ export function createRemotePanel(opts: {
       lastThreeDir = 0;
       pinchAccum = 0;
       prevTouches.clear();
+      recentDeltas = [];
     };
 
     padEl.addEventListener('touchend', endTouch, { passive: false });

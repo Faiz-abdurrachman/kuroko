@@ -907,7 +907,7 @@ export function createRemotePanel(opts: {
       const absY = Math.abs(threeAccY);
 
       if (absX >= hThresh && (threeMode === 'horiz' || absX >= absY * (horizOnly ? 1.15 : 0.95))) {
-        const dir: -1 | 1 = threeAccX < 0 ? 1 : -1;
+        const dir: -1 | 1 = threeAccX > 0 ? 1 : -1;
         const cooldownMs = lastThreeDir !== 0 && dir !== lastThreeDir ? 140 : 260;
         if (lastThreeSwipeTs > 0 && now - lastThreeSwipeTs < cooldownMs) {
           threeAccX = 0;
@@ -1182,7 +1182,7 @@ export function createRemotePanel(opts: {
               if (Math.abs(tdx) >= 34 && Math.abs(tdx) > Math.abs(tdy) * 1.2) {
                 fourMode = 'ws';
                 multiFired = true;
-                if (tdx < 0) {
+                if (tdx > 0) {
                   flashPill('4F → Pindah Window Kanan');
                   void dispatchHypr('move_ws_next');
                 } else {

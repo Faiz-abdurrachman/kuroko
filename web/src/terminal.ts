@@ -33,6 +33,11 @@ export interface TerminalController {
 
 const FONT_STEPS = [12, 14, 16];
 const RECONNECT_DELAYS_MS = [1200, 2000, 3500, 6000, 10000];
+const HEARTBEAT_INTERVAL_MS = 5000;
+const HEARTBEAT_TIMEOUT_MS = 12000;
+const CONNECT_TIMEOUT_MS = 10000;
+const PROBE_STALE_MS = 4000;
+const PROBE_TIMEOUT_MS = 3500;
 const SESSION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 
 function loadFontSize(): number {
@@ -62,6 +67,11 @@ export function createTerminalPanel(opts: {
   let reconnectTimer: number | undefined;
   let reconnectAttempt = 0;
   let enterTimer: number | undefined;
+  let settleResizeTimer: number | undefined;
+  let heartbeatTimer: number | undefined;
+  let probePendingTimer: number | undefined;
+  let connectStartedTs = 0;
+  let lastRxTs = 0;
   let sessions: TmuxSession[] = [];
   let stageEl: HTMLElement | null = null;
   let quickKeysEl: HTMLElement | null = null;
@@ -80,6 +90,8 @@ export function createTerminalPanel(opts: {
   let termActive = false;
 
   const repeatStoppers = new Set<() => void>();
+  let stopScrollMomentumFn: (() => void) | null = null;
+  let emitScrollFn: ((up: boolean, clientX?: number, clientY?: number) => void) | null = null;
   const termKeys = createTermKeyTranslator((seq) => {
     sendRaw(seq);
   });
@@ -87,6 +99,7 @@ export function createTerminalPanel(opts: {
   let cleanupListeners: (() => void) | null = null;
 
   function stopAllRepeats(): void {
+    stopScrollMomentumFn?.();
     for (const stop of repeatStoppers) {
       stop();
     }
@@ -97,12 +110,39 @@ export function createTerminalPanel(opts: {
     enterTimer = undefined;
   }
 
+  function clearSettleResizeTimer(): void {
+    window.clearTimeout(settleResizeTimer);
+    settleResizeTimer = undefined;
+  }
+
+  function stopHeartbeat(): void {
+    window.clearInterval(heartbeatTimer);
+    heartbeatTimer = undefined;
+    window.clearTimeout(probePendingTimer);
+    probePendingTimer = undefined;
+  }
+
+  function clearProbeTimer(): void {
+    window.clearTimeout(probePendingTimer);
+    probePendingTimer = undefined;
+  }
+
   function sendRaw(data: string): boolean {
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'input', data }));
       return true;
     }
     return false;
+  }
+
+  function sendPing(ws: WebSocket): boolean {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function sendResize(): void {
@@ -113,6 +153,9 @@ export function createTerminalPanel(opts: {
     fitAddon.fit();
     if (atBottom) {
       term.scrollToBottom();
+    }
+    if (term.rows > 0) {
+      term.refresh(0, term.rows - 1);
     }
     if (termActive && socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
@@ -270,6 +313,8 @@ export function createTerminalPanel(opts: {
   function detachSession(): void {
     wsGen += 1;
     clearEnterTimer();
+    clearSettleResizeTimer();
+    stopHeartbeat();
     stopAllRepeats();
     window.clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
@@ -283,6 +328,88 @@ export function createTerminalPanel(opts: {
       }
     }
     opts.onStatus(false, currentSession);
+  }
+
+  function recoverDeadSocket(ws: WebSocket, myGen: number, showNotice: boolean): void {
+    if (myGen !== wsGen || socket !== ws) return;
+    clearEnterTimer();
+    clearSettleResizeTimer();
+    stopHeartbeat();
+    socket = null;
+    try {
+      ws.close();
+    } catch {
+      // ignore close errors
+    }
+    if (!termActive || document.visibilityState === 'hidden') return;
+    opts.onStatus(false, currentSession);
+    if (showNotice) {
+      showToast('Koneksi terminal macet — menyambung ulang...');
+    }
+    connectSession(currentSession);
+  }
+
+  function startHeartbeat(ws: WebSocket, myGen: number): void {
+    stopHeartbeat();
+    heartbeatTimer = window.setInterval(() => {
+      if (myGen !== wsGen || socket !== ws || !termActive || document.visibilityState === 'hidden') {
+        stopHeartbeat();
+        return;
+      }
+      if (ws.readyState === WebSocket.CONNECTING) {
+        if (Date.now() - connectStartedTs > CONNECT_TIMEOUT_MS) {
+          recoverDeadSocket(ws, myGen, false);
+        }
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastRxTs > HEARTBEAT_TIMEOUT_MS) {
+        recoverDeadSocket(ws, myGen, true);
+        return;
+      }
+      if (!sendPing(ws)) {
+        recoverDeadSocket(ws, myGen, true);
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  function probeSocketLiveness(): void {
+    if (!termActive || document.visibilityState === 'hidden') return;
+    if (term && term.rows > 0) {
+      term.refresh(0, term.rows - 1);
+    }
+    if (
+      !socket ||
+      socket.readyState === WebSocket.CLOSED ||
+      socket.readyState === WebSocket.CLOSING
+    ) {
+      connectSession(currentSession);
+      return;
+    }
+    if (socket.readyState === WebSocket.CONNECTING) {
+      if (Date.now() - connectStartedTs > CONNECT_TIMEOUT_MS) {
+        recoverDeadSocket(socket, wsGen, false);
+      }
+      return;
+    }
+    if (Date.now() - lastRxTs > PROBE_STALE_MS && probePendingTimer === undefined) {
+      const ws = socket;
+      const myGen = wsGen;
+      const sentAt = Date.now();
+      if (!sendPing(ws)) {
+        recoverDeadSocket(ws, myGen, true);
+        return;
+      }
+      probePendingTimer = window.setTimeout(() => {
+        probePendingTimer = undefined;
+        if (myGen !== wsGen || socket !== ws || !termActive || document.visibilityState === 'hidden') {
+          return;
+        }
+        if (lastRxTs < sentAt) {
+          recoverDeadSocket(ws, myGen, true);
+        }
+      }, PROBE_TIMEOUT_MS);
+    }
   }
 
   function scheduleReconnect(gen: number): void {
@@ -327,6 +454,8 @@ export function createTerminalPanel(opts: {
 
     const myGen = ++wsGen;
     clearEnterTimer();
+    clearSettleResizeTimer();
+    stopHeartbeat();
     window.clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
     if (socket) {
@@ -350,12 +479,18 @@ export function createTerminalPanel(opts: {
     if (switchingSession) {
       term.reset();
     }
+    let needsFreshReset = !switchingSession && lastConnectedSession !== null;
+    let needsFirstRefresh = true;
+
     opts.onStatus(false, safeName);
 
     const url = wsUrl(`/ws/term?session=${encodeURIComponent(safeName)}&cols=${cols}&rows=${rows}`);
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     socket = ws;
+    connectStartedTs = Date.now();
+    lastRxTs = connectStartedTs;
+    startHeartbeat(ws, myGen);
 
     ws.addEventListener('open', () => {
       if (myGen !== wsGen || socket !== ws || !termActive || document.visibilityState === 'hidden') {
@@ -368,22 +503,55 @@ export function createTerminalPanel(opts: {
       }
       reconnectAttempt = 0;
       lastConnectedSession = safeName;
+      lastRxTs = Date.now();
+      clearProbeTimer();
       opts.onStatus(true, safeName);
       sendResize();
+      clearSettleResizeTimer();
+      settleResizeTimer = window.setTimeout(() => {
+        settleResizeTimer = undefined;
+        if (myGen === wsGen && socket === ws && termActive && document.visibilityState !== 'hidden') {
+          sendResize();
+        }
+      }, 220);
       void refreshSessions();
     });
 
     ws.addEventListener('message', (ev) => {
       if (myGen !== wsGen || socket !== ws || !term) return;
+      lastRxTs = Date.now();
+      clearProbeTimer();
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string };
+          if (msg && msg.type === 'pong') return;
+        } catch {
+          // Not JSON control message; fall through and render raw text
+        }
+      }
+      if (needsFreshReset) {
+        needsFreshReset = false;
+        term.reset();
+      }
+      const onDone = needsFirstRefresh
+        ? () => {
+            if (term && term.rows > 0) {
+              term.refresh(0, term.rows - 1);
+            }
+          }
+        : undefined;
+      needsFirstRefresh = false;
       if (ev.data instanceof ArrayBuffer) {
-        term.write(new Uint8Array(ev.data));
+        term.write(new Uint8Array(ev.data), onDone);
       } else if (typeof ev.data === 'string') {
-        term.write(ev.data);
+        term.write(ev.data, onDone);
       }
     });
 
     ws.addEventListener('close', () => {
       if (myGen !== wsGen) return;
+      clearSettleResizeTimer();
+      stopHeartbeat();
       socket = null;
       if (!termActive || document.visibilityState === 'hidden') return;
       opts.onStatus(false, currentSession);
@@ -525,6 +693,7 @@ export function createTerminalPanel(opts: {
       cmd?: string;
       hypr?: string;
       arg?: string;
+      scrollDir?: 'up' | 'down';
       title?: string;
       danger?: boolean;
       repeat?: boolean;
@@ -532,6 +701,8 @@ export function createTerminalPanel(opts: {
     }> = [
       { label: 'agy', cmd: 'agy', title: 'Jalankan agy di sesi ini' },
       { label: 'Ctrl+Alt', seq: '\x1b[15~', title: 'F5 / agy voice toggle' },
+      { label: '⇞', scrollDir: 'up', repeat: true, title: 'Scroll atas terminal' },
+      { label: '⇟', scrollDir: 'down', repeat: true, title: 'Scroll bawah terminal' },
       { label: '⌫', seq: '\x7f', repeat: true, title: 'Backspace' },
       { label: 'Alt+⌫', seq: '\x1b\x7f', repeat: true, title: 'Hapus satu kata' },
       { label: 'Clr', seq: '\x05\x15', danger: true, title: 'Bersihkan baris prompt' },
@@ -578,6 +749,12 @@ export function createTerminalPanel(opts: {
           moveBarEl?.classList.remove('hidden');
           syncQuickKeysVisibility();
           requestAnimationFrame(() => sendResize());
+          return;
+        }
+        if (k.scrollDir) {
+          for (let i = 0; i < 3; i += 1) {
+            emitScrollFn?.(k.scrollDir === 'up');
+          }
           return;
         }
         if (k.hypr) {
@@ -810,6 +987,18 @@ export function createTerminalPanel(opts: {
       toggleLaptopKbd();
     });
 
+    const resyncBtn = document.createElement('button');
+    resyncBtn.type = 'button';
+    resyncBtn.className = 'btn sm';
+    resyncBtn.textContent = 'Re-sync Layar HP';
+    resyncBtn.title = 'Sambung ulang & segarkan ukuran terminal ke layar HP';
+    resyncBtn.setAttribute('aria-label', 'Segarkan tampilan dan ukuran terminal ke layar HP');
+    resyncBtn.addEventListener('click', () => {
+      popoverBackdropEl?.classList.add('hidden');
+      showToast('Menyegarkan tampilan terminal...');
+      connectSession(currentSession);
+    });
+
     const row = document.createElement('div');
     row.className = 'popover-row';
 
@@ -840,7 +1029,7 @@ export function createTerminalPanel(opts: {
     });
 
     row.append(keysBtn, fontBtn);
-    menu.append(sLabel, popoverListEl, newBtn, showBtn, popoverKbdBtnEl, row);
+    menu.append(sLabel, popoverListEl, newBtn, showBtn, resyncBtn, popoverKbdBtnEl, row);
     popoverBackdropEl.appendChild(menu);
     container.appendChild(popoverBackdropEl);
 
@@ -874,24 +1063,203 @@ export function createTerminalPanel(opts: {
       sendRaw(data);
     });
 
-    // Short tap directly on terminal stage focuses xterm's hidden textarea (enables direct mobile typing)
-    // without popping the native keyboard during scrolls/pinches or while compact laptop keyboard is open.
+    // Smooth mobile touch-drag scrolling (works for tmux/agy mouse tracking, alt-screen, AND plain scrollback)
+    // while preserving short tap-to-focus on xterm's hidden textarea for direct mobile typing.
+    const mapDelta = (rawDx: number, rawDy: number): [number, number] =>
+      document.body.classList.contains('force-landscape') ? [rawDy, -rawDx] : [rawDx, rawDy];
+
+    const emitScrollStep = (up: boolean, clientX?: number, clientY?: number): void => {
+      if (!term) return;
+      if (term.modes.mouseTrackingMode === 'none' && term.buffer.active.type === 'normal') {
+        term.scrollLines(up ? -2 : 2);
+        return;
+      }
+      const screenEl = stageEl?.querySelector<HTMLElement>('.xterm-screen') ?? stageEl;
+      if (!screenEl) return;
+      const rect = screenEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x =
+        clientX !== undefined
+          ? Math.max(rect.left + 1, Math.min(rect.right - 1, clientX))
+          : rect.left + rect.width / 2;
+      const y =
+        clientY !== undefined
+          ? Math.max(rect.top + 1, Math.min(rect.bottom - 1, clientY))
+          : rect.top + rect.height / 2;
+      screenEl.dispatchEvent(
+        new WheelEvent('wheel', {
+          bubbles: true,
+          cancelable: true,
+          deltaMode: WheelEvent.DOM_DELTA_LINE,
+          deltaY: up ? -1 : 1,
+          clientX: x,
+          clientY: y,
+        }),
+      );
+    };
+    emitScrollFn = emitScrollStep;
+
     let tapX = 0;
     let tapY = 0;
     let tapTs = 0;
     let tapCancelled = false;
+
+    let scrollTouchId: number | null = null;
+    let scrollActive = false;
+    let scrollStartX = 0;
+    let scrollStartY = 0;
+    let scrollLastX = 0;
+    let scrollLastY = 0;
+    let scrollAnchorX = 0;
+    let scrollAnchorY = 0;
+    let scrollAccum = 0;
+    let scrollVel = 0;
+    let scrollLastTs = 0;
+    let momentumRaf = 0;
+
+    const getScrollStepPx = () => Math.max(18, Math.round(fontSize * 1.6));
+
+    const flushScrollTicks = (budget: number) => {
+      const stepPx = getScrollStepPx();
+      let emitted = 0;
+      // Natural phone scroll: drag finger DOWN (+dy) -> scroll UP (see earlier lines)
+      while (scrollAccum >= stepPx && emitted < budget) {
+        scrollAccum -= stepPx;
+        emitScrollStep(true, scrollAnchorX, scrollAnchorY);
+        emitted += 1;
+      }
+      while (scrollAccum <= -stepPx && emitted < budget) {
+        scrollAccum += stepPx;
+        emitScrollStep(false, scrollAnchorX, scrollAnchorY);
+        emitted += 1;
+      }
+      if (Math.abs(scrollAccum) > stepPx * 3) {
+        scrollAccum = Math.sign(scrollAccum) * stepPx * 3;
+      }
+    };
+
+    const stopScrollMomentum = () => {
+      if (momentumRaf) {
+        window.cancelAnimationFrame(momentumRaf);
+        momentumRaf = 0;
+      }
+      scrollVel = 0;
+      scrollAccum = 0;
+    };
+    stopScrollMomentumFn = stopScrollMomentum;
+
+    const startScrollMomentum = () => {
+      const initialVel = scrollVel;
+      stopScrollMomentum();
+      if (Math.abs(initialVel) < 0.16) return;
+      scrollVel = Math.max(-2.6, Math.min(2.6, initialVel));
+      let lastTs = performance.now();
+
+      const step = (ts: number) => {
+        const dt = Math.max(4, Math.min(40, ts - lastTs));
+        lastTs = ts;
+        scrollAccum += scrollVel * dt;
+        flushScrollTicks(3);
+        scrollVel *= Math.pow(0.89, dt / 16);
+        if (Math.abs(scrollVel) < 0.05) {
+          stopScrollMomentum();
+          return;
+        }
+        momentumRaf = window.requestAnimationFrame(step);
+      };
+      momentumRaf = window.requestAnimationFrame(step);
+    };
+
+    const findTouch = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
     const onStageTouchStart = (e: TouchEvent) => {
+      stopScrollMomentum();
       if (e.touches.length !== 1) {
         tapCancelled = true;
         tapTs = 0;
+        scrollTouchId = null;
+        scrollActive = false;
         return;
       }
+      const t = e.touches[0];
       tapCancelled = false;
-      tapX = e.touches[0].clientX;
-      tapY = e.touches[0].clientY;
+      tapX = t.clientX;
+      tapY = t.clientY;
       tapTs = Date.now();
+
+      scrollTouchId = t.identifier;
+      scrollActive = false;
+      scrollStartX = t.clientX;
+      scrollStartY = t.clientY;
+      scrollLastX = t.clientX;
+      scrollLastY = t.clientY;
+      scrollAnchorX = t.clientX;
+      scrollAnchorY = t.clientY;
+      scrollAccum = 0;
+      scrollVel = 0;
+      scrollLastTs = performance.now();
     };
+
+    const onStageTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || scrollTouchId === null) {
+        tapCancelled = true;
+        scrollActive = false;
+        return;
+      }
+      const t = findTouch(e.touches, scrollTouchId);
+      if (!t) return;
+
+      const rawDx = t.clientX - scrollLastX;
+      const rawDy = t.clientY - scrollLastY;
+      scrollLastX = t.clientX;
+      scrollLastY = t.clientY;
+
+      const [totalDx, totalDy] = mapDelta(t.clientX - scrollStartX, t.clientY - scrollStartY);
+      if (Math.hypot(totalDx, totalDy) > 10) {
+        tapCancelled = true;
+      }
+
+      if (!scrollActive) {
+        if (Math.abs(totalDy) >= 8 && Math.abs(totalDy) >= Math.abs(totalDx) * 1.05) {
+          scrollActive = true;
+          tapCancelled = true;
+        } else {
+          return;
+        }
+      }
+
+      e.preventDefault();
+      const now = performance.now();
+      const dt = Math.max(4, Math.min(80, now - scrollLastTs));
+      scrollLastTs = now;
+
+      const [, dy] = mapDelta(rawDx, rawDy);
+      if (Math.abs(dy) < 0.05) return;
+      const boost = 1 + Math.min(Math.abs(dy) / 28, 1.25);
+      const weighted = dy * boost;
+      scrollAccum += weighted;
+      flushScrollTicks(4);
+      scrollVel = scrollVel * 0.55 + (weighted / dt) * 0.45;
+    };
+
     const onStageTouchEnd = (e: TouchEvent) => {
+      if (scrollTouchId !== null && !findTouch(e.changedTouches, scrollTouchId)) {
+        return;
+      }
+      const wasScrolling = scrollActive;
+      scrollActive = false;
+      scrollTouchId = null;
+
+      if (wasScrolling) {
+        tapCancelled = true;
+        startScrollMomentum();
+        return;
+      }
       if (tapCancelled || tapTs === 0 || e.changedTouches.length !== 1) {
         tapCancelled = true;
         return;
@@ -902,6 +1270,15 @@ export function createTerminalPanel(opts: {
         tapCancelled = true;
       }
     };
+
+    const onStageTouchCancel = () => {
+      stopScrollMomentum();
+      scrollActive = false;
+      scrollTouchId = null;
+      tapCancelled = true;
+      tapTs = 0;
+    };
+
     const onStageClick = (e: MouseEvent) => {
       const wasCancelled = tapCancelled;
       tapCancelled = false;
@@ -913,7 +1290,9 @@ export function createTerminalPanel(opts: {
       term?.focus();
     };
     stageEl.addEventListener('touchstart', onStageTouchStart, { passive: true });
+    stageEl.addEventListener('touchmove', onStageTouchMove, { passive: false });
     stageEl.addEventListener('touchend', onStageTouchEnd, { passive: true });
+    stageEl.addEventListener('touchcancel', onStageTouchCancel, { passive: true });
     stageEl.addEventListener('click', onStageClick);
 
     const ro = new ResizeObserver(() => {
@@ -939,12 +1318,8 @@ export function createTerminalPanel(opts: {
         laptopKbd?.resetModifiers();
         termKeys.reset();
         detachSession();
-      } else if (
-        !socket ||
-        socket.readyState === WebSocket.CLOSED ||
-        socket.readyState === WebSocket.CLOSING
-      ) {
-        connectSession(currentSession);
+      } else {
+        probeSocketLiveness();
       }
     };
     const handlePageHide = () => {
@@ -956,14 +1331,7 @@ export function createTerminalPanel(opts: {
       detachSession();
     };
     const tryResume = () => {
-      if (!termActive || document.visibilityState === 'hidden') return;
-      if (
-        !socket ||
-        socket.readyState === WebSocket.CLOSED ||
-        socket.readyState === WebSocket.CLOSING
-      ) {
-        connectSession(currentSession);
-      }
+      probeSocketLiveness();
     };
     const handleBlur = () => {
       stopAllRepeats();
@@ -977,9 +1345,14 @@ export function createTerminalPanel(opts: {
     window.addEventListener('blur', handleBlur);
 
     cleanupListeners = () => {
+      stopScrollMomentum();
+      stopScrollMomentumFn = null;
+      emitScrollFn = null;
       ro.disconnect();
       stageEl?.removeEventListener('touchstart', onStageTouchStart);
+      stageEl?.removeEventListener('touchmove', onStageTouchMove);
       stageEl?.removeEventListener('touchend', onStageTouchEnd);
+      stageEl?.removeEventListener('touchcancel', onStageTouchCancel);
       stageEl?.removeEventListener('click', onStageClick);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pagehide', handlePageHide);

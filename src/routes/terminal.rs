@@ -6,7 +6,7 @@ use axum::{
     },
     response::IntoResponse,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ use crate::{error::AppError, state::AppState};
 const WS_TERM_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_TERM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TERM_WS_MSG_BYTES: usize = 1024 * 1024;
+const MAX_TERM_COALESCE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TmuxSessionInfo {
@@ -44,11 +45,12 @@ pub struct TermWsQuery {
     pub rows: Option<u16>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ClientTermMsg {
     Input { data: String },
     Resize { cols: u16, rows: u16 },
+    Ping,
 }
 
 pub fn validate_session_name(raw: &str) -> Result<String, AppError> {
@@ -300,11 +302,28 @@ async fn handle_pty_session(
             }
             maybe_out = out_rx.recv() => {
                 match maybe_out {
-                    Some(chunk) => {
+                    Some(first) => {
+                        let payload = match out_rx.try_recv() {
+                            Ok(second) => {
+                                let mut merged = BytesMut::with_capacity(
+                                    (first.len() + second.len()).min(MAX_TERM_COALESCE_BYTES),
+                                );
+                                merged.extend_from_slice(&first);
+                                merged.extend_from_slice(&second);
+                                while merged.len() < MAX_TERM_COALESCE_BYTES {
+                                    match out_rx.try_recv() {
+                                        Ok(more) => merged.extend_from_slice(&more),
+                                        Err(_) => break,
+                                    }
+                                }
+                                merged.freeze()
+                            }
+                            Err(_) => first,
+                        };
                         if !matches!(
                             tokio::time::timeout(
                                 Duration::from_secs(10),
-                                ws_tx.send(Message::Binary(chunk)),
+                                ws_tx.send(Message::Binary(payload)),
                             ).await,
                             Ok(Ok(()))
                         ) {
@@ -350,6 +369,18 @@ async fn handle_pty_session(
                                             });
                                         }
                                     }).await;
+                                }
+                                ClientTermMsg::Ping => {
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            ws_tx.send(Message::Text(r#"{"type":"pong"}"#.into())),
+                                        ).await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        reason = "ws_pong_failed";
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -423,5 +454,11 @@ agy-new\t1\t1\t2000
         assert_eq!(names, vec!["agy-new", "agy-old", "vibe", "dev"]);
         assert!(list[0].attached);
         assert_eq!(list[0].last_activity, 2000);
+    }
+
+    #[test]
+    fn client_term_msg_parses_ping() {
+        let msg: ClientTermMsg = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        assert_eq!(msg, ClientTermMsg::Ping);
     }
 }

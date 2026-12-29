@@ -309,6 +309,16 @@ pub fn wire_mods_to_xkb(wire: u8) -> (u32, u32) {
     (depressed, locked)
 }
 
+pub fn pinch_zoom_step(delta: f64) -> (f64, i32) {
+    let step: i32 = if delta < 0.0 { -1 } else { 1 };
+    let val = if delta.abs() >= 10.0 {
+        delta
+    } else {
+        (step as f64) * 15.0
+    };
+    (val, step)
+}
+
 fn modifier_bit_for_key(evdev_code: u32) -> Option<u32> {
     match evdev_code {
         KEY_LEFTSHIFT | 54 => Some(XKB_MOD_SHIFT),
@@ -552,18 +562,24 @@ impl WaylandDevices {
             }
             RemoteEvent::PinchZoom { delta } => {
                 if delta != 0.0 {
+                    let (val, step) = pinch_zoom_step(delta);
                     let prev_depressed = self.depressed_mods;
                     let prev_locked = self.locked_mods;
                     let ctrl_held = (prev_depressed & XKB_MOD_CTRL) != 0;
                     if !ctrl_held {
                         self.keyboard.key(t, KEY_LEFTCTRL, 1);
                         self.set_modifiers(prev_depressed | XKB_MOD_CTRL, prev_locked);
+                        let _ = self.flush();
                     }
+                    let t_wheel = t.wrapping_add(1);
                     self.pointer.axis_source(AxisSource::Wheel);
-                    self.pointer.axis(t, Axis::VerticalScroll, delta);
+                    self.pointer
+                        .axis_discrete(t_wheel, Axis::VerticalScroll, val, step);
                     self.pointer.frame();
+                    let _ = self.flush();
                     if !ctrl_held {
-                        self.keyboard.key(t, KEY_LEFTCTRL, 0);
+                        thread::sleep(Duration::from_millis(6));
+                        self.keyboard.key(t_wheel.wrapping_add(6), KEY_LEFTCTRL, 0);
                         self.set_modifiers(prev_depressed, prev_locked);
                     }
                 }
@@ -826,5 +842,13 @@ mod tests {
         assert_eq!(parse_binary_event(&[0x01, 0, 0]), None);
         assert_eq!(parse_binary_event(&[0x02, 9, 1]), None);
         assert_eq!(parse_binary_event(&[0x99, 1, 2, 3, 4, 5]), None);
+    }
+
+    #[test]
+    fn pinch_zoom_step_converts_subnotch_and_discrete_deltas() {
+        assert_eq!(pinch_zoom_step(-0.8), (-15.0, -1));
+        assert_eq!(pinch_zoom_step(1.2), (15.0, 1));
+        assert_eq!(pinch_zoom_step(-15.0), (-15.0, -1));
+        assert_eq!(pinch_zoom_step(20.0), (20.0, 1));
     }
 }

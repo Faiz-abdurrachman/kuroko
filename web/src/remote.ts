@@ -824,6 +824,9 @@ export function createRemotePanel(opts: {
     let fourDragging = false;
     let fourMode: 'none' | 'ws' | 'vol' = 'none';
     let fourVolAccum = 0;
+    let threeAccX = 0;
+    let threeAccY = 0;
+    const prevTouches = new Map<number, [number, number]>();
 
     const getCenter = (touches: TouchList): [number, number] => {
       let sx = 0;
@@ -834,6 +837,63 @@ export function createRemotePanel(opts: {
       }
       const n = Math.max(1, touches.length);
       return [sx / n, sy / n];
+    };
+
+    const getSharedDelta = (touches: TouchList): [number, number] => {
+      let sumX = 0;
+      let sumY = 0;
+      let matched = 0;
+      for (let i = 0; i < touches.length; i++) {
+        const t = touches[i];
+        const prev = prevTouches.get(t.identifier);
+        if (prev) {
+          sumX += t.clientX - prev[0];
+          sumY += t.clientY - prev[1];
+          matched += 1;
+        }
+      }
+      if (matched === 0) return [0, 0];
+      return [sumX / matched, sumY / matched];
+    };
+
+    const syncPrevTouches = (touches: TouchList): void => {
+      prevTouches.clear();
+      for (let i = 0; i < touches.length; i++) {
+        const t = touches[i];
+        prevTouches.set(t.identifier, [t.clientX, t.clientY]);
+      }
+    };
+
+    const tryFireThreeFingerSwipe = (isRelease: boolean): boolean => {
+      if (multiFired) return true;
+      const hThresh = isRelease ? 20 : 26;
+      const vThresh = isRelease ? 28 : 34;
+      const absX = Math.abs(threeAccX);
+      const absY = Math.abs(threeAccY);
+
+      if (absX >= hThresh && absX >= absY * 1.1) {
+        multiFired = true;
+        if (threeAccX < 0) {
+          flashPill('3F → Layar Kanan');
+          void dispatchHypr('ws_next');
+        } else {
+          flashPill('3F ← Layar Kiri');
+          void dispatchHypr('ws_prev');
+        }
+        return true;
+      }
+      if (absY >= vThresh && absY > absX * 1.25) {
+        multiFired = true;
+        if (threeAccY < 0) {
+          flashPill('3F ↑ App Launcher');
+          void dispatchHypr('app_launcher');
+        } else {
+          flashPill('3F ↓ Fullscreen');
+          void dispatchHypr('fullscreen');
+        }
+        return true;
+      }
+      return false;
     };
 
     const getDist2 = (touches: TouchList): number => {
@@ -860,6 +920,9 @@ export function createRemotePanel(opts: {
       fourMode = 'none';
       multiFired = false;
       fourVolAccum = 0;
+      threeAccX = 0;
+      threeAccY = 0;
+      prevTouches.clear();
       hidePill();
     };
     resetGestureFn = resetGestureState;
@@ -871,12 +934,16 @@ export function createRemotePanel(opts: {
         cancelScrollInertia(false);
         const count = e.touches.length;
         const now = performance.now();
+        const prevPeak = peakFingers;
 
         if (peakFingers === 0 || gestureStartTs === 0) {
           gestureStartTs = now;
         }
         if (count > peakFingers) {
-          peakFingers = count;
+          // Ignore a stray 4th touch/palm landing right as a 3F swipe already fired
+          if (!(multiFired && peakFingers === 3)) {
+            peakFingers = count;
+          }
         }
         const [cx, cy] = getCenter(e.touches);
 
@@ -892,6 +959,8 @@ export function createRemotePanel(opts: {
           multiFired = false;
           fourDragging = false;
           fourVolAccum = 0;
+          threeAccX = 0;
+          threeAccY = 0;
 
           if (now - lastTapTs < 270) {
             oneDragging = true;
@@ -913,18 +982,24 @@ export function createRemotePanel(opts: {
           lastMoveTs = now;
           fourMode = 'none';
           fourVolAccum = 0;
-          if (count === 2) {
+          if (count === 2 && peakFingers === 2) {
             twoMode = 'none';
             startPinchDist = getDist2(e.touches);
             lastPinchDist = startPinchDist;
             lastScrollVx = 0;
             lastScrollVy = 0;
-          } else if (count >= 3) {
+          } else if (prevPeak < 3 && peakFingers === 3) {
             twoMode = 'none';
-            if (count === 3) flashPill('3 Jari', true);
-            if (count >= 4) flashPill('4 Jari', true);
+            multiFired = false;
+            threeAccX = 0;
+            threeAccY = 0;
+            flashPill('3 Jari', true);
+          } else if (prevPeak < 4 && peakFingers >= 4) {
+            twoMode = 'none';
+            flashPill('4 Jari', true);
           }
         }
+        syncPrevTouches(e.touches);
       },
       { passive: false },
     );
@@ -939,8 +1014,8 @@ export function createRemotePanel(opts: {
         lastMoveTs = now;
 
         const [cx, cy] = getCenter(e.touches);
-        const rawDx = cx - lastCenterX;
-        const rawDy = cy - lastCenterY;
+        const [rawDx, rawDy] = getSharedDelta(e.touches);
+        syncPrevTouches(e.touches);
         lastCenterX = cx;
         lastCenterY = cy;
 
@@ -987,25 +1062,12 @@ export function createRemotePanel(opts: {
           return;
         }
 
-        if (peakFingers === 3 && count >= 3 && !multiFired) {
-          const [tdx, tdy] = mapDelta(cx - startCenterX, cy - startCenterY);
-          if (Math.hypot(tdx, tdy) >= 38) {
-            multiFired = true;
-            if (Math.abs(tdx) > Math.abs(tdy)) {
-              if (tdx < 0) {
-                flashPill('3F → Layar Kanan');
-                void dispatchHypr('ws_next');
-              } else {
-                flashPill('3F ← Layar Kiri');
-                void dispatchHypr('ws_prev');
-              }
-            } else if (tdy < 0) {
-              flashPill('3F ↑ App Launcher');
-              void dispatchHypr('app_launcher');
-            } else {
-              flashPill('3F ↓ Fullscreen');
-              void dispatchHypr('fullscreen');
-            }
+        // Keep accumulating even if one finger lifts slightly early during a fast 3F flick
+        if (peakFingers === 3 && count >= 1) {
+          if (!multiFired) {
+            threeAccX += dx;
+            threeAccY += dy;
+            tryFireThreeFingerSwipe(false);
           }
           return;
         }
@@ -1025,7 +1087,7 @@ export function createRemotePanel(opts: {
           } else {
             const [tdx, tdy] = mapDelta(cx - startCenterX, cy - startCenterY);
             if (fourMode === 'none') {
-              if (Math.abs(tdx) >= 38 && Math.abs(tdx) > Math.abs(tdy) * 1.2) {
+              if (Math.abs(tdx) >= 34 && Math.abs(tdx) > Math.abs(tdy) * 1.2) {
                 fourMode = 'ws';
                 multiFired = true;
                 if (tdx < 0) {
@@ -1060,6 +1122,7 @@ export function createRemotePanel(opts: {
 
     const endTouch = (e: TouchEvent) => {
       e.preventDefault();
+      syncPrevTouches(e.touches);
       if (e.touches.length > 0) {
         if (fourDragging && e.touches.length < 4) {
           fourDragging = false;
@@ -1098,12 +1161,14 @@ export function createRemotePanel(opts: {
           flashPill('Klik Kanan');
         }
       } else if (peakFingers === 3) {
-        if (!multiFired && elapsed < 280 && totalTravel < 16) {
-          sendButton(3, true);
-          window.setTimeout(() => sendButton(3, false), 28);
-          flashPill('Middle Click');
-        } else if (!multiFired) {
-          hidePill();
+        if (!tryFireThreeFingerSwipe(true)) {
+          if (elapsed < 280 && Math.hypot(threeAccX, threeAccY) < 14 && totalTravel < 16) {
+            sendButton(3, true);
+            window.setTimeout(() => sendButton(3, false), 28);
+            flashPill('Middle Click');
+          } else {
+            hidePill();
+          }
         }
       } else if (peakFingers >= 4) {
         if (!multiFired && elapsed < 300 && totalTravel < 18) {
@@ -1120,6 +1185,9 @@ export function createRemotePanel(opts: {
       fourMode = 'none';
       multiFired = false;
       fourVolAccum = 0;
+      threeAccX = 0;
+      threeAccY = 0;
+      prevTouches.clear();
     };
 
     padEl.addEventListener('touchend', endTouch, { passive: false });
@@ -1316,6 +1384,12 @@ export function createRemotePanel(opts: {
       sendRawKey: (_keysym, code, down) => sendRawKey(code, down),
       onSystemAction: (action) => void dispatchHypr(action, undefined, true),
       onClose: () => setSubMode('touchpad'),
+      onSwitchNative: () => {
+        setSubMode('touchpad');
+        document.body.classList.add('kbd-open');
+        typeInputEl?.focus();
+      },
+      switchNativeLabel: '⌨ HP',
     });
 
     kbdWrapEl.append(kbdHead, miniPad, laptopKbd.element);

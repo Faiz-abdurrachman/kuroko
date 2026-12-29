@@ -50,11 +50,17 @@ function isTextEditable(el: Element | null): boolean {
 function setupViewportSync(onResize?: () => void): void {
   viewportSyncCleanup?.();
 
+  const readAngle = (): number | null => {
+    const ang = screen.orientation?.angle;
+    return typeof ang === 'number' ? ang : null;
+  };
+
   let baselineHeight = Math.max(
     window.innerHeight,
     window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight,
   );
-  let lastOrientationPortrait = window.innerWidth < window.innerHeight;
+  let lastIdleWidth = window.innerWidth;
+  let lastAngle = readAngle();
   const pendingTimers = new Set<number>();
 
   const schedule = (fn: () => void, ms: number) => {
@@ -78,13 +84,19 @@ function setupViewportSync(onResize?: () => void): void {
     syncRaf = window.requestAnimationFrame(() => {
       const vv = window.visualViewport;
       const focused = isTextEditable(document.activeElement);
-      const isPortrait = window.innerWidth < window.innerHeight;
       const vvHeight = vv ? vv.height : window.innerHeight;
+      const curAngle = readAngle();
+      const angleChanged = curAngle !== null && lastAngle !== null && curAngle !== lastAngle;
+      const widthFlipped = Math.abs(window.innerWidth - lastIdleWidth) > 80;
+      const realRotation = angleChanged || widthFlipped;
 
-      if (isPortrait !== lastOrientationPortrait) {
-        lastOrientationPortrait = isPortrait;
+      if (realRotation) {
+        lastAngle = curAngle;
+        lastIdleWidth = window.innerWidth;
         baselineHeight = Math.max(window.innerHeight, Math.round(vvHeight));
       } else if (!focused) {
+        lastAngle = curAngle;
+        lastIdleWidth = window.innerWidth;
         baselineHeight = Math.max(baselineHeight, window.innerHeight, Math.round(vvHeight));
       }
 
@@ -108,6 +120,7 @@ function setupViewportSync(onResize?: () => void): void {
   };
 
   const settleReset = () => {
+    sync();
     schedule(sync, 60);
     schedule(sync, 220);
     schedule(sync, 450);
@@ -138,15 +151,24 @@ function setupViewportSync(onResize?: () => void): void {
 
   const onOrientationChange = () => {
     schedule(() => {
-      if (window.innerWidth > window.innerHeight && lockedLandscape) {
+      const curAngle = readAngle();
+      const angleChanged = curAngle !== null && lastAngle !== null && curAngle !== lastAngle;
+      const widthFlipped = Math.abs(window.innerWidth - lastIdleWidth) > 80;
+      const realLandscape =
+        (angleChanged || widthFlipped || !isTextEditable(document.activeElement)) &&
+        window.innerWidth > window.innerHeight;
+      if (realLandscape && lockedLandscape) {
         lockedLandscape = false;
         document.body.classList.remove('force-landscape');
       }
-      baselineHeight = Math.max(
-        window.innerHeight,
-        window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight,
-      );
-      lastOrientationPortrait = window.innerWidth < window.innerHeight;
+      if (angleChanged || widthFlipped || !isTextEditable(document.activeElement)) {
+        lastAngle = curAngle;
+        lastIdleWidth = window.innerWidth;
+        baselineHeight = Math.max(
+          window.innerHeight,
+          window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight,
+        );
+      }
       sync();
     }, 150);
     settleReset();
@@ -474,8 +496,15 @@ function renderShell(): void {
 
   cinemaPillEl.addEventListener('click', () => wakeCinemaPill());
 
+  let lastIdleLandscape = landscapeMql.matches;
+
   function syncCinemaMode(): void {
-    const isLandscape = lockedLandscape || landscapeMql.matches;
+    const typingActive =
+      isTextEditable(document.activeElement) || document.body.classList.contains('kbd-open');
+    if (!typingActive) {
+      lastIdleLandscape = lockedLandscape || landscapeMql.matches;
+    }
+    const isLandscape = lockedLandscape || (typingActive ? lastIdleLandscape : landscapeMql.matches);
     if (!isLandscape) {
       landscapeCinemaDismissed = false;
     }

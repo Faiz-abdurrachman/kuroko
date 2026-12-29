@@ -121,7 +121,8 @@ body.kbd-open .topbar .btn.sm {
   font-size: 12px;
 }
 
-body.kbd-open .quick-keys {
+body.kbd-open .quick-keys,
+body.kbd-open .remote-strip {
   display: none !important;
 }
 

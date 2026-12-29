@@ -188,11 +188,19 @@ export function createScreenPanel(opts: {
   let isActive = false;
   let connecting = false;
   let connectEpoch = 0;
+  let connectAbort: AbortController | null = null;
   let switchingMode = false;
   let refreshTimers: number[] = [];
   let reconnectTimer: number | undefined;
   let reconnectAttempt = 0;
+  let lastFallbackScrollTs = 0;
+  const repeatStoppers = new Set<() => void>();
+  let resetTrackpadFn: (() => void) | null = null;
   const RECONNECT_DELAYS_MS = [450, 900, 1800, 3000, 4500];
+
+  function stopAllRepeats(): void {
+    repeatStoppers.forEach((fn) => fn());
+  }
 
   // Virtual Trackpad & Camera Zoom/Pan state
   let fbW = 1366;
@@ -218,9 +226,12 @@ export function createScreenPanel(opts: {
     rfb._sendMouse(Math.round(cursorX * scale), Math.round(cursorY * scale), mask);
   }
 
-  // Immediate RFB button 0 -> 1 -> 0 transition (mirrors noVNC _handleWheel) so rapid scroll ticks never collide or drop
+  // Immediate RFB button 0 -> 1 -> 0 transition so rapid scroll ticks never collide or drop
   function emitWheelTick(up: boolean): void {
     if (!rfb) {
+      const now = performance.now();
+      if (now - lastFallbackScrollTs < 120) return;
+      lastFallbackScrollTs = now;
       void dispatchHypr('send_key', up ? 'Prior' : 'Next');
       return;
     }
@@ -233,7 +244,8 @@ export function createScreenPanel(opts: {
     const stageW = hostEl.clientWidth;
     const stageH = hostEl.clientHeight;
     const aspect = fbW > 0 && fbH > 0 ? fbW / fbH : 16 / 9;
-    const fittedW = Math.min(stageW, stageH * aspect);
+    const fittedW =
+      fitMode === 'fill' ? Math.max(stageW, stageH * aspect) : Math.min(stageW, stageH * aspect);
     const fittedH = fittedW / aspect;
     return {
       maxPanX: Math.max(0, (fittedW * targetZoom - stageW) / 2),
@@ -511,18 +523,37 @@ export function createScreenPanel(opts: {
       twoMode = 'undecided';
     });
 
+    let mouseDragging = false;
+    const stopMouse = () => {
+      if (!mouseDragging) return;
+      mouseDragging = false;
+      if (rfb) sendPointer(cursorX, cursorY, 0x0);
+    };
+    resetTrackpadFn = () => {
+      scroller?.cancel();
+      if (mode === 'drag' && rfb) sendPointer(cursorX, cursorY, 0x0);
+      mode = 'none';
+      twoMode = 'undecided';
+      stopMouse();
+    };
+
     // Desktop mouse fallback when testing from a laptop browser
     layer.addEventListener('mousedown', (e) => {
       if (!rfb) return;
       const rect = layer.getBoundingClientRect();
-      const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
-      const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
+      const isRotated = document.body.classList.contains('force-landscape');
+      const rx = isRotated
+        ? (e.clientY - rect.top) / Math.max(1, rect.height)
+        : (e.clientX - rect.left) / Math.max(1, rect.width);
+      const ry = isRotated
+        ? 1 - (e.clientX - rect.left) / Math.max(1, rect.width)
+        : (e.clientY - rect.top) / Math.max(1, rect.height);
       const btn = e.button === 2 ? 0x4 : 0x1;
+      mouseDragging = true;
       sendPointer(rx * fbW, ry * fbH, btn);
     });
-    layer.addEventListener('mouseup', () => {
-      if (rfb) sendPointer(cursorX, cursorY, 0x0);
-    });
+    window.addEventListener('mouseup', stopMouse);
+    window.addEventListener('blur', stopMouse);
     layer.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
@@ -660,6 +691,13 @@ export function createScreenPanel(opts: {
     }
   }
 
+  function abortConnectFetch(): void {
+    if (connectAbort) {
+      connectAbort.abort();
+      connectAbort = null;
+    }
+  }
+
   function scheduleReconnect(): void {
     if (!isActive || switchingMode || rfb || connecting) return;
     if (document.visibilityState === 'hidden') return;
@@ -684,7 +722,6 @@ export function createScreenPanel(opts: {
     refreshTimers = [];
   }
 
-  // Ask wayvnc for a non-incremental full frame so GPU VA-API never stays stuck on its initial 0x606060 placeholder buffer
   function requestFullRefresh(): void {
     const sock = rfb?._sock;
     const w = rfb?._fbWidth || fbW;
@@ -709,22 +746,26 @@ export function createScreenPanel(opts: {
     h264Handle?.destroy();
     h264Handle = null;
     if (rfb) {
+      const old = rfb;
+      rfb = null;
       try {
-        rfb.disconnect();
+        old.disconnect();
       } catch {
         // ignore
       }
-      rfb = null;
     }
     opts.onConnectionChange?.(false);
   }
 
   function disconnect(): void {
     connectEpoch += 1;
+    abortConnectFetch();
     connecting = false;
     reconnectAttempt = 0;
+    stopAllRepeats();
     virtualMic.stop();
-    scroller?.cancel();
+    laptopKbd?.resetModifiers();
+    resetTrackpadFn?.();
     closeLaptopKbdFn?.();
     camHud?.close();
     displayMenuBackdropEl?.classList.add('hidden');
@@ -733,8 +774,11 @@ export function createScreenPanel(opts: {
   }
 
   async function connect(): Promise<void> {
-    if (!isActive || !hostEl || connecting || rfb) return;
+    if (!isActive || !hostEl || connecting || rfb || switchingMode) return;
     clearReconnectTimer();
+    abortConnectFetch();
+    const ac = new AbortController();
+    connectAbort = ac;
     const myEpoch = ++connectEpoch;
     connecting = true;
     overlayEl?.classList.remove('hidden');
@@ -744,19 +788,23 @@ export function createScreenPanel(opts: {
     }
 
     try {
-      let st = await api<VncStatusResponse>('/api/vnc/start', { method: 'POST' });
+      let st = await api<VncStatusResponse>('/api/vnc/start', {
+        method: 'POST',
+        signal: ac.signal,
+      });
       if (!isActive || myEpoch !== connectEpoch) {
-        connecting = false;
+        if (myEpoch === connectEpoch) connecting = false;
         return;
       }
       if (st.quality !== streamQuality) {
         st = await api<VncStatusResponse>('/api/vnc/mode', {
           method: 'POST',
           body: JSON.stringify({ quality: streamQuality }),
+          signal: ac.signal,
         });
       }
       if (!isActive || myEpoch !== connectEpoch) {
-        connecting = false;
+        if (myEpoch === connectEpoch) connecting = false;
         return;
       }
       displayMode = st.mode;
@@ -767,17 +815,21 @@ export function createScreenPanel(opts: {
       opts.onWorkspaceChange(activeWs, displayMode === 'dual', laptopWsId);
       renderDisplayMenuFn?.();
     } catch (e) {
-      if (myEpoch === connectEpoch) {
-        connecting = false;
-        opts.onConnectionChange?.(false);
-        if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
-        scheduleReconnect();
+      if (ac.signal.aborted || myEpoch !== connectEpoch) {
+        if (myEpoch === connectEpoch) connecting = false;
+        return;
       }
+      connecting = false;
+      opts.onConnectionChange?.(false);
+      if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+      scheduleReconnect();
       return;
+    } finally {
+      if (connectAbort === ac) connectAbort = null;
     }
 
-    if (!isActive || myEpoch !== connectEpoch) {
-      connecting = false;
+    if (!isActive || myEpoch !== connectEpoch || switchingMode) {
+      if (myEpoch === connectEpoch) connecting = false;
       return;
     }
 
@@ -801,7 +853,7 @@ export function createScreenPanel(opts: {
         onFatalFault: () => {
           if (streamQuality !== 'compat' && isActive) {
             showToast('H.264 bermasalah, beralih ke JPEG...');
-            void setStreamQuality('compat');
+            void setStreamQuality('compat', false);
           }
         },
       });
@@ -842,10 +894,12 @@ export function createScreenPanel(opts: {
 
       rfb = client;
     } catch (e) {
-      connecting = false;
-      opts.onConnectionChange?.(false);
-      if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
-      scheduleReconnect();
+      if (myEpoch === connectEpoch) {
+        connecting = false;
+        destroyRfb();
+        if (overlayTextEl) overlayTextEl.textContent = (e as Error).message;
+        scheduleReconnect();
+      }
     }
   }
 
@@ -861,6 +915,7 @@ export function createScreenPanel(opts: {
     }
     switchingMode = true;
     connectEpoch += 1;
+    abortConnectFetch();
     reconnectAttempt = 0;
     clearReconnectTimer();
     displayMenuBackdropEl?.classList.add('hidden');
@@ -886,7 +941,7 @@ export function createScreenPanel(opts: {
       resetZoom();
       await refreshWorkspaces();
       switchingMode = false;
-      if (isActive) {
+      if (isActive && document.visibilityState !== 'hidden') {
         await connect();
       }
       showToast(
@@ -897,23 +952,27 @@ export function createScreenPanel(opts: {
     } catch (e) {
       switchingMode = false;
       showToast((e as Error).message);
-      if (isActive) {
+      if (isActive && document.visibilityState !== 'hidden') {
         await connect();
       }
     }
   }
 
-  async function setStreamQuality(nextQuality: StreamQuality): Promise<void> {
+  async function setStreamQuality(nextQuality: StreamQuality, persist = true): Promise<void> {
     if (switchingMode) return;
     const prevQuality = streamQuality;
     const prevProf = STREAM_PROFILES[prevQuality];
     const nextProf = STREAM_PROFILES[nextQuality];
     streamQuality = nextQuality;
-    try {
-      localStorage.setItem(QUALITY_STORAGE_KEY, nextQuality);
-    } catch {
-      // ignore storage errors
-    }
+
+    const persistQuality = (q: StreamQuality) => {
+      if (!persist) return;
+      try {
+        localStorage.setItem(QUALITY_STORAGE_KEY, q);
+      } catch {
+        // ignore storage errors
+      }
+    };
 
     const needsRestart = prevProf.gpu !== nextProf.gpu || prevProf.fps !== nextProf.fps || !rfb;
     displayMenuBackdropEl?.classList.add('hidden');
@@ -928,9 +987,12 @@ export function createScreenPanel(opts: {
         serverMaxFps = st.max_fps;
         rfb.qualityLevel = nextProf.rfbQuality;
         rfb.compressionLevel = nextProf.rfbCompression;
+        persistQuality(nextQuality);
         renderDisplayMenuFn?.();
         showToast(`Stream: ${nextProf.label} (${st.gpu_active ? 'H.264' : 'JPEG'} · ${st.max_fps}fps)`);
       } catch (e) {
+        streamQuality = prevQuality;
+        renderDisplayMenuFn?.();
         showToast((e as Error).message);
       }
       return;
@@ -938,6 +1000,7 @@ export function createScreenPanel(opts: {
 
     switchingMode = true;
     connectEpoch += 1;
+    abortConnectFetch();
     overlayEl?.classList.remove('hidden');
     if (overlayTextEl) overlayTextEl.textContent = `Mengatur stream ${nextProf.label}...`;
     destroyRfb();
@@ -950,24 +1013,32 @@ export function createScreenPanel(opts: {
       });
       serverGpuActive = st.gpu_active;
       serverMaxFps = st.max_fps;
+      persistQuality(nextQuality);
       switchingMode = false;
-      if (isActive) {
+      if (isActive && document.visibilityState !== 'hidden') {
         await connect();
       }
       showToast(`Stream: ${nextProf.label} (${st.gpu_active ? 'GPU H.264' : 'JPEG'} · ${st.max_fps}fps)`);
     } catch (e) {
+      streamQuality = prevQuality;
       switchingMode = false;
+      renderDisplayMenuFn?.();
       showToast((e as Error).message);
-      if (isActive) {
+      if (isActive && document.visibilityState !== 'hidden') {
         await connect();
       }
     }
   }
 
   function sendVncKey(keysym: number, code: string, fallbackKey: string): void {
-    if (rfb) {
-      rfb.sendKey(keysym, code, true);
-      window.setTimeout(() => rfb?.sendKey(keysym, code, false), 35);
+    const client = rfb;
+    if (client) {
+      client.sendKey(keysym, code, true);
+      window.setTimeout(() => {
+        if (rfb === client) {
+          client.sendKey(keysym, code, false);
+        }
+      }, 35);
     } else {
       void dispatchHypr('send_key', fallbackKey);
     }
@@ -979,19 +1050,22 @@ export function createScreenPanel(opts: {
 
     if (!text) {
       if (displayMode === 'dual') {
-        await dispatchHypr('send_key', 'Return');
+        const res = await dispatchHypr('send_key', 'Return');
+        if (res) showToast('Enter ↵');
       } else {
         sendVncKey(0xff0d, 'Enter', 'Return');
+        showToast('Enter ↵');
       }
-      showToast('Enter ↵');
       return;
     }
 
-    typeInputEl.value = '';
-    if (sendBtn) sendBtn.textContent = '↵';
-    typeInputEl.blur();
+    if (sendBtn) sendBtn.disabled = true;
     try {
-      await dispatchHypr('type_text', text);
+      const res = await dispatchHypr('type_text', text);
+      if (!res) return;
+      typeInputEl.value = '';
+      if (sendBtn) sendBtn.textContent = '↵';
+      typeInputEl.blur();
       window.setTimeout(() => {
         if (displayMode === 'dual') {
           void dispatchHypr('send_key', 'Return');
@@ -1000,8 +1074,8 @@ export function createScreenPanel(opts: {
         }
       }, 160);
       showToast('Terkirim ↵');
-    } catch (e) {
-      showToast((e as Error).message);
+    } finally {
+      if (sendBtn) sendBtn.disabled = false;
     }
   }
 
@@ -1089,8 +1163,8 @@ export function createScreenPanel(opts: {
         b.textContent = label;
         b.addEventListener('click', () => {
           moveBar.classList.add('hidden');
-          void dispatchHypr(action, arg).then(() => {
-            showToast(toastMsg || label);
+          void dispatchHypr(action, arg).then((res) => {
+            if (res) showToast(toastMsg || label);
           });
         });
         moveBar.appendChild(b);
@@ -1113,6 +1187,7 @@ export function createScreenPanel(opts: {
       closeMove.type = 'button';
       closeMove.className = 'qkey num';
       closeMove.textContent = '×';
+      closeMove.setAttribute('aria-label', 'Tutup pemindah workspace');
       closeMove.addEventListener('click', () => {
         moveBar.classList.add('hidden');
         scBar.classList.remove('hidden');
@@ -1172,12 +1247,12 @@ export function createScreenPanel(opts: {
           sendVncKey(item.keysym, item.code, item.fallback || item.code);
           if (!silent) showToast(item.label);
         } else if (item.action === 'send_key') {
-          void dispatchHypr('send_key', item.fallback).then(() => {
-            if (!silent) showToast(item.label);
+          void dispatchHypr('send_key', item.fallback).then((res) => {
+            if (res && !silent) showToast(item.label);
           });
         } else if (item.action) {
-          void dispatchHypr(item.action).then(() => {
-            if (!silent) showToast(item.label);
+          void dispatchHypr(item.action).then((res) => {
+            if (res && !silent) showToast(item.label);
           });
         }
       };
@@ -1191,24 +1266,31 @@ export function createScreenPanel(opts: {
         let startX = 0;
         let startY = 0;
         let lastTouchTs = 0;
+        let mouseHeld = false;
 
         const clearTimers = () => {
           window.clearTimeout(delayTimer);
           window.clearInterval(repTimer);
+          delayTimer = undefined;
+          repTimer = undefined;
+          touchActive = false;
+          mouseHeld = false;
         };
+        repeatStoppers.add(clearTimers);
 
-        // Swipe-safe hold-repeat on touch so horizontal scrolling of shortcut bar stays smooth
         b.addEventListener(
           'touchstart',
           (e) => {
             const t = e.touches[0];
             if (!t) return;
+            lastTouchTs = Date.now();
             touchActive = true;
             moved = false;
             repeated = false;
             startX = t.clientX;
             startY = t.clientY;
-            clearTimers();
+            window.clearTimeout(delayTimer);
+            window.clearInterval(repTimer);
             delayTimer = window.setTimeout(() => {
               if (!touchActive || moved) return;
               repeated = true;
@@ -1232,23 +1314,18 @@ export function createScreenPanel(opts: {
           { passive: true },
         );
         b.addEventListener('touchend', () => {
+          lastTouchTs = Date.now();
+          const shouldFire = touchActive && !moved && !repeated;
           clearTimers();
-          if (touchActive && !moved && !repeated) {
+          if (shouldFire) {
             fire(true);
-            lastTouchTs = Date.now();
           }
-          touchActive = false;
         });
         b.addEventListener('touchcancel', () => {
+          lastTouchTs = Date.now();
           clearTimers();
-          touchActive = false;
         });
 
-        let mouseHeld = false;
-        const stopMouse = () => {
-          clearTimers();
-          mouseHeld = false;
-        };
         b.addEventListener('mousedown', (e) => {
           if (Date.now() - lastTouchTs < 500) return;
           e.preventDefault();
@@ -1256,11 +1333,12 @@ export function createScreenPanel(opts: {
           mouseHeld = true;
           fire(true);
           delayTimer = window.setTimeout(() => {
+            if (!mouseHeld) return;
             repTimer = window.setInterval(() => fire(true), 85);
           }, 300);
         });
-        b.addEventListener('mouseup', stopMouse);
-        b.addEventListener('mouseleave', stopMouse);
+        b.addEventListener('mouseup', clearTimers);
+        b.addEventListener('mouseleave', clearTimers);
       } else {
         b.addEventListener('click', () => fire(false));
       }
@@ -1271,6 +1349,7 @@ export function createScreenPanel(opts: {
     closeSc.type = 'button';
     closeSc.className = 'qkey';
     closeSc.textContent = '×';
+    closeSc.setAttribute('aria-label', 'Tutup shortcut');
     closeSc.addEventListener('click', () => scBar.classList.add('hidden'));
     scBar.appendChild(closeSc);
     container.append(scBar, moveBar);
@@ -1284,6 +1363,7 @@ export function createScreenPanel(opts: {
     scrollUpBtn.className = 'btn sm';
     scrollUpBtn.textContent = '▲';
     scrollUpBtn.title = 'Tap / tahan untuk scroll atas';
+    scrollUpBtn.setAttribute('aria-label', 'Scroll atas');
     scroller.bindHoldButton(scrollUpBtn, true);
 
     const scrollDownBtn = document.createElement('button');
@@ -1291,6 +1371,7 @@ export function createScreenPanel(opts: {
     scrollDownBtn.className = 'btn sm';
     scrollDownBtn.textContent = '▼';
     scrollDownBtn.title = 'Tap / tahan untuk scroll bawah';
+    scrollDownBtn.setAttribute('aria-label', 'Scroll bawah');
     scroller.bindHoldButton(scrollDownBtn, false);
 
     wsStripEl = document.createElement('div');
@@ -1308,6 +1389,7 @@ export function createScreenPanel(opts: {
     scToggleBtn.className = 'btn sm';
     scToggleBtn.textContent = '⌘';
     scToggleBtn.title = 'Shortcut Hyprland';
+    scToggleBtn.setAttribute('aria-label', 'Shortcut Hyprland');
 
     wsRow.append(scrollUpBtn, scrollDownBtn, wsStripEl, kbdToggleBtn, scToggleBtn);
     container.appendChild(wsRow);
@@ -1334,11 +1416,13 @@ export function createScreenPanel(opts: {
     sendBtn.className = 'btn primary';
     sendBtn.textContent = '↵';
     sendBtn.title = 'Tekan Enter / Kirim teks';
+    sendBtn.setAttribute('aria-label', 'Kirim teks atau Enter');
 
     typeInputEl = document.createElement('input');
     typeInputEl.type = 'text';
     typeInputEl.className = 'prompt-input';
     typeInputEl.placeholder = 'Ketik ke layar / tekan mic...';
+    typeInputEl.setAttribute('aria-label', 'Ketik teks ke layar laptop');
     typeInputEl.addEventListener('input', () => {
       sendBtn.textContent = typeInputEl?.value.trim() ? 'Send' : '↵';
     });
@@ -1412,6 +1496,8 @@ export function createScreenPanel(opts: {
 
     const menuEl = document.createElement('div');
     menuEl.className = 'popover-menu';
+    menuEl.setAttribute('role', 'dialog');
+    menuEl.setAttribute('aria-label', 'Pengaturan Layar');
     displayMenuBackdropEl.appendChild(menuEl);
     container.appendChild(displayMenuBackdropEl);
 
@@ -1591,7 +1677,31 @@ export function createScreenPanel(opts: {
     renderDisplayMenu();
     renderWorkspaces();
 
-    const tryResume = () => {
+    const onHiddenTeardown = () => {
+      stopAllRepeats();
+      virtualMic.stop();
+      laptopKbd?.resetModifiers();
+      resetTrackpadFn?.();
+      abortConnectFetch();
+      clearReconnectTimer();
+      destroyRfb();
+      connecting = false;
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (isActive || rfb || connecting) {
+          onHiddenTeardown();
+        }
+        return;
+      }
+      if (isActive && !switchingMode && !rfb && !connecting) {
+        reconnectAttempt = 0;
+        void refreshWorkspaces();
+        void connect();
+      }
+    };
+    const onResume = () => {
       if (document.visibilityState === 'hidden') return;
       if (isActive && !switchingMode && !rfb && !connecting) {
         reconnectAttempt = 0;
@@ -1599,9 +1709,16 @@ export function createScreenPanel(opts: {
         void connect();
       }
     };
-    document.addEventListener('visibilitychange', tryResume);
-    window.addEventListener('pageshow', tryResume);
-    window.addEventListener('online', tryResume);
+    const onBlur = () => {
+      stopAllRepeats();
+      laptopKbd?.resetModifiers();
+      resetTrackpadFn?.();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onHiddenTeardown);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('pageshow', onResume);
+    window.addEventListener('online', onResume);
   }
 
   return {

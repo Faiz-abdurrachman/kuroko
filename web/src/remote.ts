@@ -132,9 +132,22 @@ export function createRemotePanel(opts: {
   let active = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: number | undefined;
+  let reconnectAttempt = 0;
   let statusPollTimer: number | undefined;
   let pillTimer: number | undefined;
   let wireMods = 0;
+  let volDragging = false;
+  let brightDragging = false;
+  let scBarEl: HTMLElement | null = null;
+  let moveBarEl: HTMLElement | null = null;
+  let wsRowEl: HTMLElement | null = null;
+  let resetGestureFn: (() => void) | null = null;
+  const holdStoppers = new Set<() => void>();
+  const RECONNECT_DELAYS_MS = [800, 1500, 3000, 5000];
+
+  function stopAllHolds(): void {
+    holdStoppers.forEach((fn) => fn());
+  }
 
   let activeWs = 1;
   let workspaces: WorkspaceItem[] = [];
@@ -190,6 +203,27 @@ export function createRemotePanel(opts: {
   let scrollVelY = 0;
   let scrollLastTs = 0;
 
+  function showPadConn(text: string, withRetry = false): void {
+    if (!padConnEl) return;
+    padConnEl.innerHTML = '';
+    const msg = document.createElement('div');
+    msg.textContent = text;
+    padConnEl.appendChild(msg);
+    if (withRetry) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn sm primary remote-conn-retry';
+      btn.textContent = 'Coba lagi';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        reconnectAttempt = 0;
+        connectWs();
+      });
+      padConnEl.appendChild(btn);
+    }
+    padConnEl.classList.remove('hidden');
+  }
+
   function cancelScrollInertia(sendStop = false): void {
     if (scrollRaf) {
       window.cancelAnimationFrame(scrollRaf);
@@ -202,7 +236,11 @@ export function createRemotePanel(opts: {
 
   function sendBin(buf: Uint8Array): void {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(buf);
+      try {
+        ws.send(buf);
+      } catch {
+        // ignore transient close
+      }
     }
   }
 
@@ -275,7 +313,11 @@ export function createRemotePanel(opts: {
   function sendReleaseAll(): void {
     wireMods = 0;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send('release');
+      try {
+        ws.send('release');
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -326,17 +368,29 @@ export function createRemotePanel(opts: {
     scrollRaf = window.requestAnimationFrame(step);
   }
 
+  function startPolling(): void {
+    window.clearInterval(statusPollTimer);
+    if (!active || document.visibilityState === 'hidden') return;
+    statusPollTimer = window.setInterval(() => {
+      if (active && document.visibilityState !== 'hidden') {
+        void refreshRemoteStatus();
+      }
+    }, 4500);
+  }
+
+  function stopPolling(): void {
+    window.clearInterval(statusPollTimer);
+    statusPollTimer = undefined;
+  }
+
   function connectWs(): void {
-    if (!active) return;
+    if (!active || document.visibilityState === 'hidden') return;
     window.clearTimeout(reconnectTimer);
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
 
-    if (padConnEl) {
-      padConnEl.textContent = 'Menghubungkan touchpad...';
-      padConnEl.classList.remove('hidden');
-    }
+    showPadConn(reconnectAttempt > 0 ? 'Menghubungkan ulang touchpad...' : 'Menghubungkan touchpad...');
 
     const sock = new WebSocket(wsUrl('/ws/remote'));
     sock.binaryType = 'arraybuffer';
@@ -344,20 +398,18 @@ export function createRemotePanel(opts: {
 
     sock.addEventListener('open', () => {
       if (ws !== sock) return;
+      reconnectAttempt = 0;
       opts.onStatusChange(true);
       if (padConnEl) padConnEl.classList.add('hidden');
     });
 
     sock.addEventListener('message', (ev) => {
-      if (typeof ev.data !== 'string') return;
+      if (ws !== sock || typeof ev.data !== 'string') return;
       try {
         const msg = JSON.parse(ev.data) as { status?: string; error?: string };
         if (msg.error) {
           showToast(msg.error);
-          if (padConnEl) {
-            padConnEl.textContent = msg.error;
-            padConnEl.classList.remove('hidden');
-          }
+          showPadConn(msg.error, true);
         }
       } catch {
         // ignore
@@ -369,17 +421,18 @@ export function createRemotePanel(opts: {
         ws = null;
         wireMods = 0;
         opts.onStatusChange(false);
-        if (active) {
-          if (padConnEl) {
-            padConnEl.textContent = 'Menghubungkan ulang...';
-            padConnEl.classList.remove('hidden');
-          }
-          reconnectTimer = window.setTimeout(connectWs, 1200);
+        if (active && document.visibilityState !== 'hidden') {
+          const delay =
+            RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+          reconnectAttempt += 1;
+          showPadConn('Touchpad terputus — menghubungkan ulang...', true);
+          reconnectTimer = window.setTimeout(connectWs, delay);
         }
       }
     });
 
     sock.addEventListener('error', () => {
+      if (ws !== sock) return;
       try {
         sock.close();
       } catch {
@@ -393,12 +446,13 @@ export function createRemotePanel(opts: {
     cancelScrollInertia(false);
     sendReleaseAll();
     if (ws) {
+      const old = ws;
+      ws = null;
       try {
-        ws.close();
+        old.close();
       } catch {
         // ignore
       }
-      ws = null;
     }
   }
 
@@ -471,10 +525,12 @@ export function createRemotePanel(opts: {
     if (micBtnDock) {
       micBtnDock.classList.toggle('recording', recording);
       micBtnDock.innerHTML = recording ? STOP_SVG : MIC_SVG;
+      micBtnDock.setAttribute('aria-label', recording ? 'Hentikan VN Mic' : 'Mulai VN Mic');
     }
     if (micBtnKbd) {
       micBtnKbd.classList.toggle('recording', recording);
       micBtnKbd.innerHTML = recording ? `${STOP_SVG}<span>Stop</span>` : `${MIC_SVG}<span>VN</span>`;
+      micBtnKbd.setAttribute('aria-label', recording ? 'Hentikan VN Mic' : 'Mulai VN Mic');
     }
   }
 
@@ -502,6 +558,7 @@ export function createRemotePanel(opts: {
       pill.type = 'button';
       pill.className = `ws-pill${id === activeWs ? ' active' : ''}`;
       pill.textContent = String(id);
+      pill.setAttribute('aria-label', `Workspace ${id}`);
       pill.addEventListener('click', () => void dispatchHypr('ws_goto', String(id)));
       wsStripEl.appendChild(pill);
     }
@@ -550,7 +607,7 @@ export function createRemotePanel(opts: {
     if (mediaPlayBtn) {
       mediaPlayBtn.textContent = playing ? '⏸' : '▶';
     }
-    if (volSliderEl && document.activeElement !== volSliderEl) {
+    if (volSliderEl && !volDragging && document.activeElement !== volSliderEl) {
       volSliderEl.value = String(Math.min(120, remoteStatus.volume));
     }
     if (volLabelEl) {
@@ -563,7 +620,7 @@ export function createRemotePanel(opts: {
       brightRowEl.classList.toggle('hidden', remoteStatus.brightness === null);
     }
     if (remoteStatus.brightness !== null) {
-      if (brightSliderEl && document.activeElement !== brightSliderEl) {
+      if (brightSliderEl && !brightDragging && document.activeElement !== brightSliderEl) {
         brightSliderEl.value = String(remoteStatus.brightness);
       }
       if (brightLabelEl) {
@@ -574,17 +631,22 @@ export function createRemotePanel(opts: {
 
   function setSubMode(next: RemoteSubMode): void {
     subMode = next;
+    resetGestureFn?.();
+    stopAllHolds();
     cancelScrollInertia(false);
     if (next !== 'keyboard') {
       laptopKbd?.hide();
     } else {
       typeInputEl?.blur();
+      scBarEl?.classList.add('hidden');
+      moveBarEl?.classList.add('hidden');
       laptopKbd?.show();
     }
 
     padWrapEl?.classList.toggle('hidden', next !== 'touchpad');
     kbdWrapEl?.classList.toggle('hidden', next !== 'keyboard');
     mediaPanelEl?.classList.toggle('hidden', next !== 'media');
+    wsRowEl?.classList.toggle('hidden', next === 'keyboard');
     dockEl?.classList.toggle('hidden', next === 'keyboard');
     kbdToggleBtn?.classList.toggle('active-lock', next === 'keyboard');
     mediaToggleBtn?.classList.toggle('active-lock', next === 'media');
@@ -760,6 +822,7 @@ export function createRemotePanel(opts: {
     let lastScrollVy = 0;
     let multiFired = false;
     let fourDragging = false;
+    let fourMode: 'none' | 'ws' | 'vol' = 'none';
     let fourVolAccum = 0;
 
     const getCenter = (touches: TouchList): [number, number] => {
@@ -781,6 +844,26 @@ export function createRemotePanel(opts: {
       );
     };
 
+    const resetGestureState = () => {
+      cancelScrollInertia(true);
+      if (fourDragging) {
+        fourDragging = false;
+        sendWindowDrag(2);
+      }
+      if (oneDragging) {
+        oneDragging = false;
+        sendButton(1, false);
+      }
+      peakFingers = 0;
+      gestureStartTs = 0;
+      twoMode = 'none';
+      fourMode = 'none';
+      multiFired = false;
+      fourVolAccum = 0;
+      hidePill();
+    };
+    resetGestureFn = resetGestureState;
+
     padEl.addEventListener(
       'touchstart',
       (e) => {
@@ -789,6 +872,9 @@ export function createRemotePanel(opts: {
         const count = e.touches.length;
         const now = performance.now();
 
+        if (peakFingers === 0 || gestureStartTs === 0) {
+          gestureStartTs = now;
+        }
         if (count > peakFingers) {
           peakFingers = count;
         }
@@ -802,6 +888,7 @@ export function createRemotePanel(opts: {
           lastCenterY = cy;
           totalTravel = 0;
           twoMode = 'none';
+          fourMode = 'none';
           multiFired = false;
           fourDragging = false;
           fourVolAccum = 0;
@@ -814,7 +901,6 @@ export function createRemotePanel(opts: {
             oneDragging = false;
           }
         } else {
-          // Upgraded to 2, 3, or 4 fingers: abort 1-finger drag cleanly & reset center anchor
           if (oneDragging) {
             oneDragging = false;
             sendButton(1, false);
@@ -825,6 +911,8 @@ export function createRemotePanel(opts: {
           lastCenterY = cy;
           totalTravel = 0;
           lastMoveTs = now;
+          fourMode = 'none';
+          fourVolAccum = 0;
           if (count === 2) {
             twoMode = 'none';
             startPinchDist = getDist2(e.touches);
@@ -885,9 +973,6 @@ export function createRemotePanel(opts: {
           }
 
           if (twoMode === 'scroll') {
-            // Wayland axis: positive vertical scrolls down.
-            // Standard touchpad (naturalScroll=false): swipe down -> scroll down (+dy)
-            // Natural scroll (naturalScroll=true): swipe up -> scroll down (-dy)
             const sign = settings.naturalScroll ? -1 : 1;
             const sdx = dx * 1.45 * sign;
             const sdy = dy * 1.45 * sign;
@@ -896,7 +981,6 @@ export function createRemotePanel(opts: {
             lastScrollVy = sdy / dt;
           } else if (twoMode === 'pinch') {
             if (Math.abs(pinchDelta) > 0.6) {
-              // Spread fingers (+) -> zoom in (Ctrl + negative vertical scroll)
               sendPinchZoom(-pinchDelta * 0.45);
             }
           }
@@ -940,28 +1024,32 @@ export function createRemotePanel(opts: {
             }
           } else {
             const [tdx, tdy] = mapDelta(cx - startCenterX, cy - startCenterY);
-            if (!multiFired && Math.abs(tdx) >= 38 && Math.abs(tdx) > Math.abs(tdy)) {
-              multiFired = true;
-              if (tdx < 0) {
-                flashPill('4F → Pindah Window Kanan');
-                void dispatchHypr('move_ws_next');
-              } else {
-                flashPill('4F ← Pindah Window Kiri');
-                void dispatchHypr('move_ws_prev');
-              }
-            } else if (!multiFired || fourVolAccum !== 0) {
-              if (Math.abs(tdy) > Math.abs(tdx)) {
+            if (fourMode === 'none') {
+              if (Math.abs(tdx) >= 38 && Math.abs(tdx) > Math.abs(tdy) * 1.2) {
+                fourMode = 'ws';
                 multiFired = true;
-                fourVolAccum += dy;
-                if (fourVolAccum <= -26) {
-                  fourVolAccum = 0;
-                  flashPill('4F ↑ Volume +');
-                  void dispatchHypr('vol_up');
-                } else if (fourVolAccum >= 26) {
-                  fourVolAccum = 0;
-                  flashPill('4F ↓ Volume −');
-                  void dispatchHypr('vol_down');
+                if (tdx < 0) {
+                  flashPill('4F → Pindah Window Kanan');
+                  void dispatchHypr('move_ws_next');
+                } else {
+                  flashPill('4F ← Pindah Window Kiri');
+                  void dispatchHypr('move_ws_prev');
                 }
+              } else if (Math.abs(tdy) >= 16 && Math.abs(tdy) > Math.abs(tdx) * 1.2) {
+                fourMode = 'vol';
+                multiFired = true;
+                fourVolAccum = tdy;
+              }
+            } else if (fourMode === 'vol') {
+              fourVolAccum += dy;
+              if (fourVolAccum <= -26) {
+                fourVolAccum = 0;
+                flashPill('4F ↑ Volume +');
+                void dispatchHypr('vol_up');
+              } else if (fourVolAccum >= 26) {
+                fourVolAccum = 0;
+                flashPill('4F ↓ Volume −');
+                void dispatchHypr('vol_down');
               }
             }
           }
@@ -973,7 +1061,6 @@ export function createRemotePanel(opts: {
     const endTouch = (e: TouchEvent) => {
       e.preventDefault();
       if (e.touches.length > 0) {
-        // Still holding some fingers: if 4F live drag was active and fingers dropped < 4, release drag
         if (fourDragging && e.touches.length < 4) {
           fourDragging = false;
           sendWindowDrag(2);
@@ -985,7 +1072,7 @@ export function createRemotePanel(opts: {
         return;
       }
 
-      const elapsed = performance.now() - gestureStartTs;
+      const elapsed = gestureStartTs > 0 ? performance.now() - gestureStartTs : 9999;
 
       if (fourDragging) {
         fourDragging = false;
@@ -1028,13 +1115,22 @@ export function createRemotePanel(opts: {
       }
 
       peakFingers = 0;
+      gestureStartTs = 0;
       twoMode = 'none';
+      fourMode = 'none';
       multiFired = false;
       fourVolAccum = 0;
     };
 
     padEl.addEventListener('touchend', endTouch, { passive: false });
-    padEl.addEventListener('touchcancel', endTouch, { passive: false });
+    padEl.addEventListener(
+      'touchcancel',
+      (e) => {
+        e.preventDefault();
+        resetGestureState();
+      },
+      { passive: false },
+    );
 
     // Desktop mouse testing support on touchpad surface
     let mouseDown = false;
@@ -1047,15 +1143,19 @@ export function createRemotePanel(opts: {
     });
     window.addEventListener('mousemove', (e) => {
       if (!mouseDown || !active) return;
-      const dx = (e.clientX - mouseX) * settings.sensitivity;
-      const dy = (e.clientY - mouseY) * settings.sensitivity;
+      const [dx, dy] = mapDelta(
+        (e.clientX - mouseX) * settings.sensitivity,
+        (e.clientY - mouseY) * settings.sensitivity,
+      );
       mouseX = e.clientX;
       mouseY = e.clientY;
       sendMove(dx, dy);
     });
-    window.addEventListener('mouseup', () => {
+    const stopPadMouse = () => {
       mouseDown = false;
-    });
+    };
+    window.addEventListener('mouseup', stopPadMouse);
+    window.addEventListener('blur', stopPadMouse);
 
     // Dedicated tactile Left / Right click bar at bottom edge of touchpad (1-hand friendly)
     const clickBar = document.createElement('div');
@@ -1077,19 +1177,35 @@ export function createRemotePanel(opts: {
         b.classList.add('pressed');
         sendButton(btnId, true);
       };
-      const up = (e: Event) => {
+      const release = () => {
         if (!held) return;
-        e.preventDefault();
         held = false;
         b.classList.remove('pressed');
         sendButton(btnId, false);
       };
+      holdStoppers.add(release);
       b.addEventListener('touchstart', (e) => down(e, true), { passive: false });
-      b.addEventListener('touchend', up, { passive: false });
-      b.addEventListener('touchcancel', up, { passive: false });
+      b.addEventListener(
+        'touchend',
+        (e) => {
+          e.preventDefault();
+          lastT = Date.now();
+          release();
+        },
+        { passive: false },
+      );
+      b.addEventListener(
+        'touchcancel',
+        (e) => {
+          e.preventDefault();
+          lastT = Date.now();
+          release();
+        },
+        { passive: false },
+      );
       b.addEventListener('mousedown', (e) => down(e, false));
-      b.addEventListener('mouseup', up);
-      b.addEventListener('mouseleave', up);
+      b.addEventListener('mouseup', release);
+      b.addEventListener('mouseleave', release);
       return b;
     };
 
@@ -1115,6 +1231,7 @@ export function createRemotePanel(opts: {
     micBtnKbd.className = 'btn sm remote-vn-pill';
     micBtnKbd.innerHTML = `${MIC_SVG}<span>VN</span>`;
     micBtnKbd.title = 'Voice Note / Mic langsung ke laptop';
+    micBtnKbd.setAttribute('aria-label', 'Mulai VN Mic');
     micBtnKbd.addEventListener('click', () => toggleMic());
 
     const kbdMediaBtn = document.createElement('button');
@@ -1136,6 +1253,7 @@ export function createRemotePanel(opts: {
     const miniPad = document.createElement('div');
     miniPad.className = 'remote-mini-pad';
     miniPad.textContent = 'Mini Touchpad · Geser kursor / tap klik';
+    let mpActive = false;
     let mpX = 0;
     let mpY = 0;
     let mpStart = 0;
@@ -1144,8 +1262,12 @@ export function createRemotePanel(opts: {
       'touchstart',
       (e) => {
         e.preventDefault();
+        if (e.touches.length !== 1) {
+          mpActive = false;
+          return;
+        }
         const t = e.touches[0];
-        if (!t) return;
+        mpActive = true;
         mpX = t.clientX;
         mpY = t.clientY;
         mpStart = performance.now();
@@ -1157,8 +1279,8 @@ export function createRemotePanel(opts: {
       'touchmove',
       (e) => {
         e.preventDefault();
+        if (!mpActive || e.touches.length !== 1) return;
         const t = e.touches[0];
-        if (!t) return;
         const [dx, dy] = mapDelta(t.clientX - mpX, t.clientY - mpY);
         mpX = t.clientX;
         mpY = t.clientY;
@@ -1172,10 +1294,19 @@ export function createRemotePanel(opts: {
       'touchend',
       (e) => {
         e.preventDefault();
-        if (e.touches.length === 0 && performance.now() - mpStart < 210 && mpTravel < 10) {
+        if (mpActive && e.touches.length === 0 && performance.now() - mpStart < 210 && mpTravel < 10) {
           sendButton(1, true);
           window.setTimeout(() => sendButton(1, false), 28);
         }
+        mpActive = false;
+      },
+      { passive: false },
+    );
+    miniPad.addEventListener(
+      'touchcancel',
+      (e) => {
+        e.preventDefault();
+        mpActive = false;
       },
       { passive: false },
     );
@@ -1227,6 +1358,7 @@ export function createRemotePanel(opts: {
       b.className = `btn remote-tr-btn${primary ? ' primary' : ''}`;
       b.textContent = label;
       b.title = title;
+      b.setAttribute('aria-label', title);
       b.addEventListener('click', () => void dispatchHypr(action));
       return b;
     };
@@ -1259,15 +1391,18 @@ export function createRemotePanel(opts: {
     volMuteBtn.className = 'btn sm';
     volMuteBtn.textContent = '🔇';
     volMuteBtn.title = 'Mute / Unmute';
+    volMuteBtn.setAttribute('aria-label', 'Mute atau Unmute');
     volMuteBtn.addEventListener('click', async () => {
-      const res = await api<{ volume: number; muted: boolean }>('/api/remote/volume', {
-        method: 'POST',
-        body: JSON.stringify({ toggle_mute: true }),
-      }).catch(() => null);
-      if (res) {
+      try {
+        const res = await api<{ volume: number; muted: boolean }>('/api/remote/volume', {
+          method: 'POST',
+          body: JSON.stringify({ toggle_mute: true }),
+        });
         remoteStatus.volume = res.volume;
         remoteStatus.muted = res.muted;
         renderStatusUi();
+      } catch (e) {
+        showToast((e as Error).message);
       }
     });
 
@@ -1275,6 +1410,7 @@ export function createRemotePanel(opts: {
     volMinus.type = 'button';
     volMinus.className = 'btn sm';
     volMinus.textContent = '−';
+    volMinus.setAttribute('aria-label', 'Volume turun');
     volMinus.addEventListener('click', () => void dispatchHypr('vol_down'));
 
     volSliderEl = document.createElement('input');
@@ -1284,7 +1420,26 @@ export function createRemotePanel(opts: {
     volSliderEl.step = '2';
     volSliderEl.value = '50';
     volSliderEl.className = 'remote-range';
+    volSliderEl.setAttribute('aria-label', 'Slider Volume');
     let volTimer: number | undefined;
+    const endVolDrag = () => {
+      volDragging = false;
+    };
+    volSliderEl.addEventListener('pointerdown', () => {
+      volDragging = true;
+    });
+    volSliderEl.addEventListener('touchstart', () => {
+      volDragging = true;
+    }, { passive: true });
+    volSliderEl.addEventListener('mousedown', () => {
+      volDragging = true;
+    });
+    volSliderEl.addEventListener('pointerup', endVolDrag);
+    volSliderEl.addEventListener('pointercancel', endVolDrag);
+    volSliderEl.addEventListener('touchend', endVolDrag);
+    volSliderEl.addEventListener('touchcancel', endVolDrag);
+    volSliderEl.addEventListener('mouseup', endVolDrag);
+    volSliderEl.addEventListener('change', endVolDrag);
     volSliderEl.addEventListener('input', () => {
       const val = Number(volSliderEl!.value);
       remoteStatus.volume = val;
@@ -1294,11 +1449,13 @@ export function createRemotePanel(opts: {
         void api<{ volume: number; muted: boolean }>('/api/remote/volume', {
           method: 'POST',
           body: JSON.stringify({ percent: val }),
-        }).then((r) => {
-          remoteStatus.volume = r.volume;
-          remoteStatus.muted = r.muted;
-          renderStatusUi();
-        }).catch(() => {});
+        })
+          .then((r) => {
+            remoteStatus.volume = r.volume;
+            remoteStatus.muted = r.muted;
+            renderStatusUi();
+          })
+          .catch((e) => showToast((e as Error).message));
       }, 65);
     });
 
@@ -1306,6 +1463,7 @@ export function createRemotePanel(opts: {
     volPlus.type = 'button';
     volPlus.className = 'btn sm';
     volPlus.textContent = '+';
+    volPlus.setAttribute('aria-label', 'Volume naik');
     volPlus.addEventListener('click', () => void dispatchHypr('vol_up'));
 
     volCtrlRow.append(volMuteBtn, volMinus, volSliderEl, volPlus);
@@ -1392,6 +1550,7 @@ export function createRemotePanel(opts: {
     bMinus.type = 'button';
     bMinus.className = 'btn sm';
     bMinus.textContent = '☀−';
+    bMinus.setAttribute('aria-label', 'Kurangi kecerahan');
     bMinus.addEventListener('click', () => void dispatchHypr('bright_down'));
 
     brightSliderEl = document.createElement('input');
@@ -1401,7 +1560,26 @@ export function createRemotePanel(opts: {
     brightSliderEl.step = '2';
     brightSliderEl.value = '70';
     brightSliderEl.className = 'remote-range';
+    brightSliderEl.setAttribute('aria-label', 'Slider Kecerahan');
     let brightTimer: number | undefined;
+    const endBrightDrag = () => {
+      brightDragging = false;
+    };
+    brightSliderEl.addEventListener('pointerdown', () => {
+      brightDragging = true;
+    });
+    brightSliderEl.addEventListener('touchstart', () => {
+      brightDragging = true;
+    }, { passive: true });
+    brightSliderEl.addEventListener('mousedown', () => {
+      brightDragging = true;
+    });
+    brightSliderEl.addEventListener('pointerup', endBrightDrag);
+    brightSliderEl.addEventListener('pointercancel', endBrightDrag);
+    brightSliderEl.addEventListener('touchend', endBrightDrag);
+    brightSliderEl.addEventListener('touchcancel', endBrightDrag);
+    brightSliderEl.addEventListener('mouseup', endBrightDrag);
+    brightSliderEl.addEventListener('change', endBrightDrag);
     brightSliderEl.addEventListener('input', () => {
       const val = Number(brightSliderEl!.value);
       remoteStatus.brightness = val;
@@ -1411,10 +1589,12 @@ export function createRemotePanel(opts: {
         void api<{ brightness: number }>('/api/remote/brightness', {
           method: 'POST',
           body: JSON.stringify({ percent: val }),
-        }).then((r) => {
-          remoteStatus.brightness = r.brightness;
-          renderStatusUi();
-        }).catch(() => {});
+        })
+          .then((r) => {
+            remoteStatus.brightness = r.brightness;
+            renderStatusUi();
+          })
+          .catch((e) => showToast((e as Error).message));
       }, 65);
     });
 
@@ -1422,6 +1602,7 @@ export function createRemotePanel(opts: {
     bPlus.type = 'button';
     bPlus.className = 'btn sm';
     bPlus.textContent = '☀+';
+    bPlus.setAttribute('aria-label', 'Tambah kecerahan');
     bPlus.addEventListener('click', () => void dispatchHypr('bright_up'));
 
     bCtrlRow.append(bMinus, brightSliderEl, bPlus);
@@ -1451,9 +1632,11 @@ export function createRemotePanel(opts: {
     // 5. Collapsible Hyprland Shortcut Drawer + Sup+Shift Move Picker (identical to Screen!)
     const scBar = document.createElement('div');
     scBar.className = 'quick-keys hidden';
+    scBarEl = scBar;
 
     const moveBar = document.createElement('div');
     moveBar.className = 'quick-keys move-keys hidden';
+    moveBarEl = moveBar;
 
     const renderMoveBar = () => {
       moveBar.innerHTML = '';
@@ -1482,6 +1665,7 @@ export function createRemotePanel(opts: {
       closeMv.type = 'button';
       closeMv.className = 'qkey num';
       closeMv.textContent = '×';
+      closeMv.setAttribute('aria-label', 'Tutup pemindah workspace');
       closeMv.addEventListener('click', () => {
         moveBar.classList.add('hidden');
         scBar.classList.remove('hidden');
@@ -1562,6 +1746,7 @@ export function createRemotePanel(opts: {
     // 6. Workspace & Navigation Row (consistent with Screen!)
     const wsRow = document.createElement('div');
     wsRow.className = 'screen-ws-row';
+    wsRowEl = wsRow;
 
     const mkScrollHold = (label: string, dir: -1 | 1) => {
       const b = document.createElement('button');
@@ -1569,7 +1754,9 @@ export function createRemotePanel(opts: {
       b.className = 'btn sm';
       b.textContent = label;
       b.title = dir < 0 ? 'Scroll ke atas' : 'Scroll ke bawah';
+      b.setAttribute('aria-label', dir < 0 ? 'Scroll atas' : 'Scroll bawah');
       let timer: number | undefined;
+      let lastTouchTs = 0;
       const fire = () => sendScroll(0, dir * 32, false);
       const stop = () => {
         if (timer !== undefined) {
@@ -1578,19 +1765,30 @@ export function createRemotePanel(opts: {
           sendScroll(0, 0, true);
         }
       };
+      holdStoppers.add(stop);
       b.addEventListener(
         'touchstart',
         (e) => {
           e.preventDefault();
+          lastTouchTs = Date.now();
+          stop();
           fire();
           timer = window.setInterval(fire, 65);
         },
         { passive: false },
       );
-      b.addEventListener('touchend', stop);
-      b.addEventListener('touchcancel', stop);
+      b.addEventListener('touchend', () => {
+        lastTouchTs = Date.now();
+        stop();
+      });
+      b.addEventListener('touchcancel', () => {
+        lastTouchTs = Date.now();
+        stop();
+      });
       b.addEventListener('mousedown', (e) => {
+        if (Date.now() - lastTouchTs < 500) return;
         e.preventDefault();
+        stop();
         fire();
         timer = window.setInterval(fire, 65);
       });
@@ -1607,6 +1805,7 @@ export function createRemotePanel(opts: {
     mediaToggleBtn.className = 'btn sm';
     mediaToggleBtn.innerHTML = MEDIA_SVG;
     mediaToggleBtn.title = 'Panel Media, Volume & Kecerahan';
+    mediaToggleBtn.setAttribute('aria-label', 'Panel Media, Volume & Kecerahan');
     mediaToggleBtn.addEventListener('click', () => {
       setSubMode(subMode === 'media' ? 'touchpad' : 'media');
     });
@@ -1616,6 +1815,7 @@ export function createRemotePanel(opts: {
     kbdToggleBtn.className = 'btn sm';
     kbdToggleBtn.innerHTML = KBD_SVG;
     kbdToggleBtn.title = 'Full Laptop Keyboard Besar';
+    kbdToggleBtn.setAttribute('aria-label', 'Full Laptop Keyboard Besar');
     kbdToggleBtn.addEventListener('click', () => {
       setSubMode(subMode === 'keyboard' ? 'touchpad' : 'keyboard');
     });
@@ -1625,6 +1825,7 @@ export function createRemotePanel(opts: {
     scToggleBtn.className = 'btn sm';
     scToggleBtn.textContent = '⌘';
     scToggleBtn.title = 'Shortcut Hyprland';
+    scToggleBtn.setAttribute('aria-label', 'Shortcut Hyprland');
     scToggleBtn.addEventListener('click', () => {
       if (!moveBar.classList.contains('hidden')) {
         moveBar.classList.add('hidden');
@@ -1652,6 +1853,7 @@ export function createRemotePanel(opts: {
     micBtnDock.className = 'mic-btn';
     micBtnDock.innerHTML = MIC_SVG;
     micBtnDock.title = 'VN / Mic HP langsung ke laptop';
+    micBtnDock.setAttribute('aria-label', 'Mulai VN Mic');
     micBtnDock.addEventListener('click', () => toggleMic());
 
     typeInputEl = document.createElement('input');
@@ -1659,6 +1861,7 @@ export function createRemotePanel(opts: {
     typeInputEl.className = 'prompt-input';
     typeInputEl.placeholder = 'Ketik cepat / tekan mic VN...';
     typeInputEl.autocomplete = 'off';
+    typeInputEl.setAttribute('aria-label', 'Ketik teks ke laptop');
     typeInputEl.setAttribute('enterkeyhint', 'send');
 
     const sendBtn = document.createElement('button');
@@ -1667,6 +1870,7 @@ export function createRemotePanel(opts: {
     sendBtn.style.minWidth = '44px';
     sendBtn.textContent = '↵';
     sendBtn.title = 'Kirim teks / Enter';
+    sendBtn.setAttribute('aria-label', 'Kirim teks atau Enter');
 
     typeInputEl.addEventListener('input', () => {
       sendBtn.textContent = typeInputEl?.value.trim() ? 'Kirim' : '↵';
@@ -1693,6 +1897,8 @@ export function createRemotePanel(opts: {
 
     const menuEl = document.createElement('div');
     menuEl.className = 'popover-menu';
+    menuEl.setAttribute('role', 'dialog');
+    menuEl.setAttribute('aria-label', 'Pengaturan Remote');
     settingsBackdropEl.appendChild(menuEl);
     container.appendChild(settingsBackdropEl);
 
@@ -1777,13 +1983,17 @@ export function createRemotePanel(opts: {
       guideLabel.className = 'popover-label';
       guideLabel.textContent = 'Panduan Gestur';
 
+      const fourDesc =
+        settings.fourFingerMode === 'move'
+          ? '4F: Tap Play/Pause · Geser Window Live'
+          : '4F: Tap Play/Pause · ◄► Pindah WS · ▲▼ Vol';
       const guideBox = document.createElement('div');
       guideBox.className = 'popover-meta remote-guide';
       guideBox.innerHTML =
         '1F: Gerak · Tap Klik · 2×Tap Drag<br>' +
         '2F: Tap Kanan · Scroll 2D · Cubit Zoom<br>' +
         '3F: Tap Tengah · ◄► WS · ▲ App · ▼ FS<br>' +
-        '4F: Tap Play/Pause · Geser Window';
+        fourDesc;
       menuEl.append(guideLabel, guideBox);
     };
     renderSettingsFn = renderSettings;
@@ -1795,11 +2005,26 @@ export function createRemotePanel(opts: {
     setSubMode('touchpad');
 
     window.addEventListener('blur', () => {
+      stopAllHolds();
+      resetGestureState();
+      laptopKbd?.resetModifiers();
       if (active) sendReleaseAll();
     });
     document.addEventListener('visibilitychange', () => {
-      if (active && document.visibilityState === 'hidden') {
+      if (!active) return;
+      if (document.visibilityState === 'hidden') {
+        stopPolling();
+        window.clearTimeout(reconnectTimer);
+        stopAllHolds();
+        resetGestureState();
+        laptopKbd?.resetModifiers();
         sendReleaseAll();
+        disconnectWs();
+      } else {
+        reconnectAttempt = 0;
+        connectWs();
+        void refreshRemoteStatus();
+        startPolling();
       }
     });
   }
@@ -1808,7 +2033,7 @@ export function createRemotePanel(opts: {
     mount,
     onActivate() {
       active = true;
-      // Stop wayvnc AND cleanly remove Dual virtual display so zero phantom screens remain in Remote mode
+      reconnectAttempt = 0;
       void api<{ exited_dual?: boolean }>('/api/vnc/stop', { method: 'POST' })
         .then((res) => {
           if (res?.exited_dual) {
@@ -1822,14 +2047,13 @@ export function createRemotePanel(opts: {
       connectWs();
       void refreshWorkspaces();
       void refreshRemoteStatus();
-      window.clearInterval(statusPollTimer);
-      statusPollTimer = window.setInterval(() => {
-        if (active) void refreshRemoteStatus();
-      }, 4500);
+      startPolling();
     },
     onDeactivate() {
       active = false;
-      window.clearInterval(statusPollTimer);
+      stopPolling();
+      stopAllHolds();
+      resetGestureFn?.();
       virtualMic.stop();
       laptopKbd?.resetModifiers();
       settingsBackdropEl?.classList.add('hidden');

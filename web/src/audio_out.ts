@@ -23,12 +23,14 @@ export interface AudioOutController {
   togglePhone(): Promise<void>;
   syncBuffer(): void;
   stop(sendApiStop?: boolean): void;
+  destroy(): void;
   onChange(listener: (state: AudioOutState) => void): () => void;
 }
 
 const CODEC_KEY = 'kuroko_audio_codec';
 const PKT_OPUS = 0x01;
 const PKT_PCM_S16 = 0x02;
+const READY_TIMEOUT_MS = 10_000;
 
 interface AudioReadyMsg {
   status?: string;
@@ -54,15 +56,14 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
     this.started = false;
     this.basePrebufferMs = 180;
     this.prebufferMs = this.basePrebufferMs;
-    this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
-    this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
-    this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
+    this.applyThresholds();
     this.lastL = 0;
     this.lastR = 0;
     this.fadeInLeft = 0;
     this.fadeInLen = 48;
     this.underruns = 0;
     this.overflows = 0;
+    this.cleanSamples = 0;
     this.statsCounter = 0;
 
     this.port.onmessage = (ev) => {
@@ -72,10 +73,9 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
         this.readIdx = this.writeIdx;
         this.buffered = 0;
         this.started = false;
-        this.prebufferMs = 160;
-        this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
-        this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
-        this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
+        this.prebufferMs = this.basePrebufferMs;
+        this.cleanSamples = 0;
+        this.applyThresholds();
         this.lastL = 0;
         this.lastR = 0;
         this.fadeInLeft = this.fadeInLen;
@@ -95,7 +95,6 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
             this.readIdx = (this.readIdx + 1) % this.cap;
           }
         }
-        // Only trim excessive backlog to avoid abrupt cuts during normal Wi-Fi bursts
         if (this.buffered > this.maxCap) {
           const drop = this.buffered - this.targetCap;
           this.readIdx = (this.readIdx + drop) % this.cap;
@@ -109,6 +108,12 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
         }
       }
     };
+  }
+
+  applyThresholds() {
+    this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
+    this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
+    this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
   }
 
   process(_inputs, outputs) {
@@ -139,12 +144,10 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
       this.buffered = 0;
       this.started = false;
       this.underruns++;
-      // Adapt buffer upward automatically on harsh Wi-Fi jitter spikes (up to 320 ms)
+      this.cleanSamples = 0;
       if (this.prebufferMs < 320) {
         this.prebufferMs = Math.min(320, this.prebufferMs + 50);
-        this.prebuffer = Math.round(sampleRate * (this.prebufferMs / 1000));
-        this.targetCap = Math.round(sampleRate * ((this.prebufferMs + 25) / 1000));
-        this.maxCap = Math.round(sampleRate * ((this.prebufferMs + 240) / 1000));
+        this.applyThresholds();
       }
       for (; i < n; i++) {
         this.lastL *= 0.94;
@@ -169,6 +172,15 @@ class KurokoRingPlayer extends AudioWorkletProcessor {
         if (out.length > 1) outR[i] = sr;
       }
       this.buffered -= n;
+      // Decay jitter prebuffer back toward 180 ms after 8s of clean playback
+      if (this.prebufferMs > this.basePrebufferMs) {
+        this.cleanSamples += n;
+        if (this.cleanSamples >= sampleRate * 8) {
+          this.cleanSamples = 0;
+          this.prebufferMs = Math.max(this.basePrebufferMs, this.prebufferMs - 20);
+          this.applyThresholds();
+        }
+      }
     }
 
     this.statsCounter += n;
@@ -207,11 +219,11 @@ function saveCodec(codec: AudioCodecMode): void {
   }
 }
 
-function setIosPlaybackSession(): void {
+function setIosAudioSession(type: 'playback' | 'auto'): void {
   try {
     const nav = navigator as Navigator & { audioSession?: { type: string } };
     if (nav.audioSession) {
-      nav.audioSession.type = 'playback';
+      nav.audioSession.type = type;
     }
   } catch {
     // unsupported or restricted
@@ -270,6 +282,7 @@ class LinearResampler {
     if (!this.initialized) {
       this.prevL = inL[0];
       this.prevR = inR[0];
+      this.frac = 0;
       this.initialized = true;
     }
 
@@ -279,14 +292,15 @@ class LinearResampler {
     let pos = this.frac;
     let outLen = 0;
 
-    while (pos < n) {
+    // Interpolate strictly through [prev .. in[n-1]] so chunk boundaries never duplicate the tail sample
+    while (pos < n - 1) {
       const i0 = Math.floor(pos);
       const t = pos - i0;
       const l0 = i0 < 0 ? this.prevL : inL[i0];
       const r0 = i0 < 0 ? this.prevR : inR[i0];
       const i1 = i0 + 1;
-      const l1 = i1 >= n ? inL[n - 1] : inL[i1];
-      const r1 = i1 >= n ? inR[n - 1] : inR[i1];
+      const l1 = i1 < 0 ? this.prevL : inL[i1];
+      const r1 = i1 < 0 ? this.prevR : inR[i1];
       outL[outLen] = l0 + (l1 - l0) * t;
       outR[outLen] = r0 + (r1 - r0) * t;
       outLen++;
@@ -319,10 +333,13 @@ export function createAudioOutController(): AudioOutController {
   let ctx: AudioContext | null = null;
   let workletNode: AudioWorkletNode | null = null;
   let workletReadyCtx: AudioContext | null = null;
+  let workletLoadPromise: Promise<void> | null = null;
   let ws: WebSocket | null = null;
   let decoder: AudioDecoder | null = null;
+  let readyTimer: number | null = null;
   let decodeErrors = 0;
   let fallbackUsed = false;
+  let changedAudioSession = false;
   let connectSeq = 0;
   let currentSr = 48000;
   let currentCh = 2;
@@ -334,6 +351,13 @@ export function createAudioOutController(): AudioOutController {
     const snap = { ...state };
     listeners.forEach((fn) => fn(snap));
   };
+
+  function clearReadyTimer(): void {
+    if (readyTimer !== null) {
+      window.clearTimeout(readyTimer);
+      readyTimer = null;
+    }
+  }
 
   function closeDecoder(): void {
     if (decoder) {
@@ -348,26 +372,28 @@ export function createAudioOutController(): AudioOutController {
     chunkTimestampUs = 0;
   }
 
-  function closeWs(sendStopCmd: boolean): void {
+  function closeWs(sendStopCmd: boolean): boolean {
+    let sentStop = false;
     if (ws) {
       const sock = ws;
       ws = null;
       try {
         if (sendStopCmd && sock.readyState === WebSocket.OPEN) {
           sock.send('stop');
+          sentStop = true;
         }
         sock.close();
       } catch {
         // ignore
       }
     }
+    return sentStop;
   }
 
   function pushStereoFrames(l: Float32Array, r: Float32Array, srcRate: number): void {
     if (!workletNode || !ctx) return;
     const [outL, outR] = resampler.process(l, r, srcRate, ctx.sampleRate);
     if (outL.length === 0) return;
-    // Copy into transferable standalone buffers so resampler views never detach unexpectedly
     const copyL = new Float32Array(outL);
     const copyR = new Float32Array(outR);
     workletNode.port.postMessage(
@@ -377,45 +403,61 @@ export function createAudioOutController(): AudioOutController {
   }
 
   async function ensureAudioGraph(): Promise<AudioContext> {
-    setIosPlaybackSession();
+    setIosAudioSession('playback');
+    changedAudioSession = true;
     if (!ctx || ctx.state === 'closed') {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       ctx = new Ctx({ latencyHint: 'interactive' });
       workletReadyCtx = null;
+      workletLoadPromise = null;
     }
-    // Kick resume synchronously during user gesture before any await
-    const resumePromise = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
-    if (workletReadyCtx !== ctx || !workletNode) {
-      if (!ctx.audioWorklet) {
+    const localCtx = ctx;
+    const resumePromise = localCtx.state === 'suspended' ? localCtx.resume() : Promise.resolve();
+    if (workletReadyCtx !== localCtx || !workletNode) {
+      if (!localCtx.audioWorklet) {
         await resumePromise;
         throw new Error('Browser tidak mendukung AudioWorklet untuk audio streaming');
       }
-      const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
-      const url = URL.createObjectURL(blob);
-      try {
-        await ctx.audioWorklet.addModule(url);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-      workletNode = new AudioWorkletNode(ctx, 'kuroko-ring-player', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-      });
-      workletNode.port.onmessage = (ev) => {
-        const msg = ev.data as { type?: string; latencyMs?: number } | null;
-        if (msg?.type === 'stats' && typeof msg.latencyMs === 'number' && state.status === 'streaming') {
-          if (state.latencyMs !== msg.latencyMs) {
-            state.latencyMs = msg.latencyMs;
-            emit();
+      if (!workletLoadPromise) {
+        workletLoadPromise = (async () => {
+          const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+          const url = URL.createObjectURL(blob);
+          try {
+            await localCtx.audioWorklet.addModule(url);
+          } finally {
+            URL.revokeObjectURL(url);
           }
-        }
-      };
-      workletNode.connect(ctx.destination);
-      workletReadyCtx = ctx;
+        })().catch((err) => {
+          workletLoadPromise = null;
+          throw err;
+        });
+      }
+      await workletLoadPromise;
+      if (ctx !== localCtx) {
+        await resumePromise;
+        throw new Error('AudioContext berubah saat inisialisasi');
+      }
+      if (!workletNode) {
+        workletNode = new AudioWorkletNode(localCtx, 'kuroko-ring-player', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        workletNode.port.onmessage = (ev) => {
+          const msg = ev.data as { type?: string; latencyMs?: number } | null;
+          if (msg?.type === 'stats' && typeof msg.latencyMs === 'number' && state.status === 'streaming') {
+            if (state.latencyMs !== msg.latencyMs) {
+              state.latencyMs = msg.latencyMs;
+              emit();
+            }
+          }
+        };
+        workletNode.connect(localCtx.destination);
+      }
+      workletReadyCtx = localCtx;
     }
     await resumePromise;
-    return ctx;
+    return localCtx;
   }
 
   function handleOpusFallback(mode: AudioOutputMode, mySeq: number, reason: string): void {
@@ -435,6 +477,7 @@ export function createAudioOutController(): AudioOutController {
         output: (audioData: AudioData) => {
           try {
             if (mySeq !== connectSeq) return;
+            decodeErrors = 0;
             const frames = audioData.numberOfFrames;
             const channels = audioData.numberOfChannels;
             const left = new Float32Array(frames);
@@ -456,7 +499,6 @@ export function createAudioOutController(): AudioOutController {
                 right[i] = channels > 1 ? inter[i * channels + 1] : left[i];
               }
             } else {
-              // Convert generic format via planar float if supported by UA
               audioData.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
               if (channels > 1) {
                 audioData.copyTo(right, { planeIndex: 1, format: 'f32-planar' });
@@ -475,10 +517,8 @@ export function createAudioOutController(): AudioOutController {
           }
         },
         error: () => {
-          decodeErrors++;
-          if (decodeErrors >= 3) {
-            handleOpusFallback(mode, mySeq, 'Opus tidak cocok di browser — pakai Mono Hemat');
-          }
+          if (mySeq !== connectSeq) return;
+          handleOpusFallback(mode, mySeq, 'Opus tidak cocok di browser — pakai Mono Hemat');
         },
       });
       dec.configure({
@@ -518,13 +558,25 @@ export function createAudioOutController(): AudioOutController {
     pushStereoFrames(left, right, currentSr);
   }
 
-  function stop(sendApiStop = true): void {
-    connectSeq++;
-    fallbackUsed = false;
-    closeWs(true);
+  function resetAudioRuntime(): void {
+    clearReadyTimer();
     closeDecoder();
     resampler.reset();
     workletNode?.port.postMessage({ type: 'reset' });
+    if (ctx && ctx.state === 'running') {
+      void ctx.suspend().catch(() => {});
+    }
+    if (changedAudioSession) {
+      changedAudioSession = false;
+      setIosAudioSession('auto');
+    }
+  }
+
+  function stop(sendApiStop = true, forceKeepaliveApi = false): void {
+    connectSeq++;
+    fallbackUsed = false;
+    const sentWsStop = closeWs(true);
+    resetAudioRuntime();
 
     const wasActive = state.mode !== 'laptop' || state.status !== 'idle';
     state.mode = 'laptop';
@@ -534,7 +586,7 @@ export function createAudioOutController(): AudioOutController {
     state.error = null;
     emit();
 
-    if (sendApiStop && wasActive) {
+    if (sendApiStop && wasActive && (!sentWsStop || forceKeepaliveApi)) {
       void fetch('/api/audio/stop', {
         method: 'POST',
         credentials: 'same-origin',
@@ -556,6 +608,7 @@ export function createAudioOutController(): AudioOutController {
     const mySeq = ++connectSeq;
     if (!isFallback) fallbackUsed = false;
 
+    clearReadyTimer();
     closeWs(false);
     closeDecoder();
     resampler.reset();
@@ -567,7 +620,6 @@ export function createAudioOutController(): AudioOutController {
     emit();
 
     try {
-      // Trigger AudioContext init/resume immediately inside user gesture chain
       await ensureAudioGraph();
     } catch (err) {
       if (mySeq !== connectSeq) return;
@@ -575,6 +627,7 @@ export function createAudioOutController(): AudioOutController {
       state.mode = 'laptop';
       state.status = 'error';
       state.error = msg;
+      resetAudioRuntime();
       emit();
       showToast(msg);
       return;
@@ -610,6 +663,18 @@ export function createAudioOutController(): AudioOutController {
     sock.binaryType = 'arraybuffer';
     ws = sock;
 
+    readyTimer = window.setTimeout(() => {
+      readyTimer = null;
+      if (mySeq !== connectSeq || ws !== sock || state.status !== 'connecting') return;
+      state.error = 'Server audio tidak merespons (timeout)';
+      state.status = 'error';
+      state.mode = 'laptop';
+      closeWs(false);
+      resetAudioRuntime();
+      emit();
+      showToast(state.error);
+    }, READY_TIMEOUT_MS);
+
     sock.addEventListener('message', (ev) => {
       if (mySeq !== connectSeq || ws !== sock) return;
 
@@ -620,12 +685,14 @@ export function createAudioOutController(): AudioOutController {
             state.status = 'error';
             state.error = msg.error;
             state.mode = 'laptop';
+            closeWs(false);
+            resetAudioRuntime();
             emit();
             showToast(msg.error);
-            closeWs(false);
             return;
           }
           if (msg.status === 'ready') {
+            clearReadyTimer();
             currentSr = msg.sample_rate ?? 48000;
             currentCh = msg.channels ?? 2;
             const actualCodec: AudioCodecMode =
@@ -682,16 +749,18 @@ export function createAudioOutController(): AudioOutController {
 
     sock.addEventListener('close', () => {
       if (mySeq !== connectSeq || ws !== sock) return;
+      const wasActive = state.status === 'streaming' || state.status === 'connecting';
       ws = null;
-      closeDecoder();
-      resampler.reset();
-      workletNode?.port.postMessage({ type: 'reset' });
+      resetAudioRuntime();
       if (state.status !== 'error') {
         state.mode = 'laptop';
         state.status = 'idle';
         state.latencyMs = 0;
         state.bitrateKbps = 0;
         emit();
+        if (wasActive) {
+          showToast('Koneksi audio terputus — kembali ke Laptop');
+        }
       }
     });
 
@@ -700,7 +769,9 @@ export function createAudioOutController(): AudioOutController {
       state.error = 'Koneksi audio terputus';
       state.status = 'error';
       state.mode = 'laptop';
+      resetAudioRuntime();
       emit();
+      showToast('Koneksi audio terputus');
       try {
         sock.close();
       } catch {
@@ -709,17 +780,14 @@ export function createAudioOutController(): AudioOutController {
     });
   }
 
-  // Always stop & restore laptop audio immediately when tab closes or navigates away
   const onPageLeave = () => {
     if (state.mode !== 'laptop' || state.status === 'streaming' || state.status === 'connecting') {
-      stop(true);
+      stop(true, true);
     }
   };
   window.addEventListener('pagehide', onPageLeave);
   window.addEventListener('beforeunload', onPageLeave);
 
-  // Sync with backend status lazily on creation? No need to disturb running audio,
-  // just probe Opus support lightly so UI can show clear capability if desired.
   void checkOpusWebCodecs().then((ok) => {
     opusSupportDone = true;
     state.opusSupported = ok;
@@ -761,7 +829,27 @@ export function createAudioOutController(): AudioOutController {
       emit();
       showToast('Buffer audio di-sync');
     },
-    stop,
+    stop: (sendApiStop = true) => stop(sendApiStop, false),
+    destroy() {
+      window.removeEventListener('pagehide', onPageLeave);
+      window.removeEventListener('beforeunload', onPageLeave);
+      stop(true, true);
+      if (workletNode) {
+        try {
+          workletNode.disconnect();
+        } catch {
+          // ignore
+        }
+        workletNode = null;
+      }
+      if (ctx) {
+        void ctx.close().catch(() => {});
+        ctx = null;
+      }
+      workletReadyCtx = null;
+      workletLoadPromise = null;
+      listeners.clear();
+    },
     onChange(listener) {
       listeners.add(listener);
       listener({ ...state });

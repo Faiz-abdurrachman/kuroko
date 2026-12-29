@@ -20,6 +20,26 @@ interface HyprActionResponse {
 const appEl = document.getElementById('app')!;
 let lockedLandscape = false;
 let syncRaf = 0;
+let viewportSyncCleanup: (() => void) | null = null;
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      case "'":
+        return '&#39;';
+      default:
+        return ch;
+    }
+  });
+}
 
 function isTextEditable(el: Element | null): boolean {
   if (!el) return false;
@@ -27,86 +47,135 @@ function isTextEditable(el: Element | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA';
 }
 
-function resetFullViewport(onResize?: () => void): void {
-  window.scrollTo(0, 0);
-  document.body.classList.remove('kbd-open');
-  document.documentElement.style.removeProperty('--app-height');
-  document.documentElement.style.setProperty('--app-top', '0px');
-  onResize?.();
-}
-
-function syncViewportHeight(onResize?: () => void): void {
-  window.cancelAnimationFrame(syncRaf);
-  syncRaf = window.requestAnimationFrame(() => {
-    const vv = window.visualViewport;
-    const focused = isTextEditable(document.activeElement);
-    const vvHeight = vv ? vv.height : window.innerHeight;
-    const kbdOpen = focused && window.innerHeight - vvHeight > 110;
-
-    if (!kbdOpen) {
-      resetFullViewport(onResize);
-      return;
-    }
-
-    // Keep landscape untouched if user locked it; compact chrome cleanly above keyboard
-    window.scrollTo(0, 0);
-    document.body.classList.add('kbd-open');
-
-    const offsetTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
-    document.documentElement.style.setProperty('--app-height', `${Math.round(vvHeight)}px`);
-    document.documentElement.style.setProperty('--app-top', `${offsetTop}px`);
-    onResize?.();
-  });
-}
-
 function setupViewportSync(onResize?: () => void): void {
-  const sync = () => syncViewportHeight(onResize);
-  const settleReset = () => {
-    window.setTimeout(sync, 60);
-    window.setTimeout(sync, 220);
-    window.setTimeout(sync, 450);
+  viewportSyncCleanup?.();
+
+  let baselineHeight = Math.max(
+    window.innerHeight,
+    window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight,
+  );
+  let lastOrientationPortrait = window.innerWidth < window.innerHeight;
+  const pendingTimers = new Set<number>();
+
+  const schedule = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      pendingTimers.delete(id);
+      fn();
+    }, ms);
+    pendingTimers.add(id);
   };
 
-  document.addEventListener(
-    'gesturestart',
-    (e) => {
-      e.preventDefault();
-    },
-    { passive: false },
-  );
+  const resetFullViewport = () => {
+    window.scrollTo(0, 0);
+    document.body.classList.remove('kbd-open');
+    document.documentElement.style.removeProperty('--app-height');
+    document.documentElement.style.setProperty('--app-top', '0px');
+    onResize?.();
+  };
 
-  document.addEventListener(
-    'dblclick',
-    (e) => {
-      e.preventDefault();
-    },
-    { passive: false },
-  );
+  const sync = () => {
+    window.cancelAnimationFrame(syncRaf);
+    syncRaf = window.requestAnimationFrame(() => {
+      const vv = window.visualViewport;
+      const focused = isTextEditable(document.activeElement);
+      const isPortrait = window.innerWidth < window.innerHeight;
+      const vvHeight = vv ? vv.height : window.innerHeight;
 
-  resetFullViewport(onResize);
+      if (isPortrait !== lastOrientationPortrait) {
+        lastOrientationPortrait = isPortrait;
+        baselineHeight = Math.max(window.innerHeight, Math.round(vvHeight));
+      } else if (!focused) {
+        baselineHeight = Math.max(baselineHeight, window.innerHeight, Math.round(vvHeight));
+      }
 
-  window.visualViewport?.addEventListener('resize', sync);
-  window.visualViewport?.addEventListener('scroll', sync);
-  window.addEventListener('resize', sync);
+      const deltaFromInner = window.innerHeight - vvHeight;
+      const deltaFromBaseline = baselineHeight - vvHeight;
+      const kbdOpen = focused && (deltaFromInner > 110 || deltaFromBaseline > 140);
 
-  document.addEventListener('focusin', (e) => {
+      if (!kbdOpen) {
+        resetFullViewport();
+        return;
+      }
+
+      window.scrollTo(0, 0);
+      document.body.classList.add('kbd-open');
+
+      const offsetTop = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+      document.documentElement.style.setProperty('--app-height', `${Math.round(vvHeight)}px`);
+      document.documentElement.style.setProperty('--app-top', `${offsetTop}px`);
+      onResize?.();
+    });
+  };
+
+  const settleReset = () => {
+    schedule(sync, 60);
+    schedule(sync, 220);
+    schedule(sync, 450);
+  };
+
+  const onGestureStart = (e: Event) => {
+    e.preventDefault();
+  };
+
+  const onDblClick = (e: Event) => {
+    const target = e.target as Element | null;
+    if (isTextEditable(target) || target?.closest('.xterm')) {
+      return;
+    }
+    e.preventDefault();
+  };
+
+  const onFocusIn = (e: FocusEvent) => {
     if (isTextEditable(e.target as Element | null)) {
       window.scrollTo(0, 0);
       settleReset();
     }
-  });
+  };
 
-  document.addEventListener('focusout', () => {
+  const onFocusOut = () => {
     settleReset();
-  });
+  };
 
-  window.addEventListener('orientationchange', () => {
-    if (window.innerWidth > window.innerHeight && lockedLandscape) {
-      lockedLandscape = false;
-      document.body.classList.remove('force-landscape');
-    }
+  const onOrientationChange = () => {
+    schedule(() => {
+      if (window.innerWidth > window.innerHeight && lockedLandscape) {
+        lockedLandscape = false;
+        document.body.classList.remove('force-landscape');
+      }
+      baselineHeight = Math.max(
+        window.innerHeight,
+        window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight,
+      );
+      lastOrientationPortrait = window.innerWidth < window.innerHeight;
+      sync();
+    }, 150);
     settleReset();
-  });
+  };
+
+  document.addEventListener('gesturestart', onGestureStart, { passive: false });
+  document.addEventListener('dblclick', onDblClick, { passive: false });
+  window.visualViewport?.addEventListener('resize', sync);
+  window.visualViewport?.addEventListener('scroll', sync);
+  window.addEventListener('resize', sync);
+  document.addEventListener('focusin', onFocusIn);
+  document.addEventListener('focusout', onFocusOut);
+  window.addEventListener('orientationchange', onOrientationChange);
+
+  resetFullViewport();
+
+  viewportSyncCleanup = () => {
+    window.cancelAnimationFrame(syncRaf);
+    pendingTimers.forEach((id) => window.clearTimeout(id));
+    pendingTimers.clear();
+    document.removeEventListener('gesturestart', onGestureStart);
+    document.removeEventListener('dblclick', onDblClick);
+    window.visualViewport?.removeEventListener('resize', sync);
+    window.visualViewport?.removeEventListener('scroll', sync);
+    window.removeEventListener('resize', sync);
+    document.removeEventListener('focusin', onFocusIn);
+    document.removeEventListener('focusout', onFocusOut);
+    window.removeEventListener('orientationchange', onOrientationChange);
+  };
 }
 
 async function setLandscapeLock(
@@ -121,9 +190,11 @@ async function setLandscapeLock(
 
   if (enable) {
     if (document.documentElement.requestFullscreen && orientation?.lock) {
+      let enteredFs = false;
       try {
         if (!document.fullscreenElement) {
           await document.documentElement.requestFullscreen();
+          enteredFs = true;
         }
         await orientation.lock('landscape');
         lockedLandscape = true;
@@ -132,7 +203,10 @@ async function setLandscapeLock(
         window.setTimeout(onAfterResize, 160);
         return;
       } catch {
-        // Fallback for iPhone Safari
+        if (enteredFs && document.fullscreenElement) {
+          await document.exitFullscreen().catch(() => {});
+        }
+        // Fallback for iPhone Safari or browsers rejecting orientation.lock
       }
     }
 
@@ -172,7 +246,7 @@ function renderLogin(hostname: string): void {
           <img src="/icon.svg" alt="Kuroko" />
           <div>
             <h1>Kuroko</h1>
-            <span>${hostname || 'laptop'}</span>
+            <span>${escapeHtml(hostname || 'laptop')}</span>
           </div>
         </div>
         <input
@@ -182,10 +256,11 @@ function renderLogin(hostname: string): void {
           inputmode="numeric"
           autocomplete="one-time-code"
           placeholder="••••"
+          aria-label="PIN Kuroko"
           autofocus
           required
         />
-        <div class="auth-error" id="auth-error"></div>
+        <div class="auth-error" id="auth-error" role="alert"></div>
         <button type="submit" class="btn primary">Unlock</button>
       </form>
     </div>
@@ -267,25 +342,25 @@ function renderShell(): void {
     <div class="shell">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="status-dot offline" id="top-dot"></span>
+          <span class="status-dot offline" id="top-dot" aria-hidden="true"></span>
           <div class="tab-switch" role="tablist">
-            <button type="button" class="tab-btn${activeTab === 'screen' ? ' active' : ''}" data-tab="screen">Screen</button>
-            <button type="button" class="tab-btn${activeTab === 'term' ? ' active' : ''}" data-tab="term">Term</button>
-            <button type="button" class="tab-btn${activeTab === 'remote' ? ' active' : ''}" data-tab="remote">Remote</button>
+            <button type="button" role="tab" aria-selected="${activeTab === 'screen'}" class="tab-btn${activeTab === 'screen' ? ' active' : ''}" data-tab="screen">Screen</button>
+            <button type="button" role="tab" aria-selected="${activeTab === 'term'}" class="tab-btn${activeTab === 'term' ? ' active' : ''}" data-tab="term">Term</button>
+            <button type="button" role="tab" aria-selected="${activeTab === 'remote'}" class="tab-btn${activeTab === 'remote' ? ' active' : ''}" data-tab="remote">Remote</button>
           </div>
         </div>
         <div class="topbar-right">
           <button id="top-context" type="button" class="btn sm mono" title="Mode layar Mirror / Dual">WS 1▾</button>
           <button id="top-refresh" type="button" class="btn sm" title="Refresh" aria-label="Refresh">${REFRESH_SVG}</button>
-          <button id="top-rotate" type="button" class="btn sm" title="Landscape / Portrait">⤢</button>
+          <button id="top-rotate" type="button" class="btn sm" title="Landscape / Portrait" aria-label="Putar layar Landscape atau Portrait">⤢</button>
           <button id="top-cinema" type="button" class="btn sm" title="Fullscreen (sembunyikan tombol)" aria-label="Fullscreen">${FULLSCREEN_SVG}</button>
         </div>
       </header>
       <div id="cinema-pill" class="cinema-pill" role="toolbar" aria-label="Kontrol Fullscreen"></div>
       <main class="workspace">
-        <section class="panel${activeTab === 'screen' ? ' active' : ''}" id="panel-screen"></section>
-        <section class="panel${activeTab === 'term' ? ' active' : ''}" id="panel-term"></section>
-        <section class="panel${activeTab === 'remote' ? ' active' : ''}" id="panel-remote"></section>
+        <section class="panel${activeTab === 'screen' ? ' active' : ''}" id="panel-screen" role="tabpanel"></section>
+        <section class="panel${activeTab === 'term' ? ' active' : ''}" id="panel-term" role="tabpanel"></section>
+        <section class="panel${activeTab === 'remote' ? ' active' : ''}" id="panel-remote" role="tabpanel"></section>
       </main>
     </div>
   `;
@@ -382,15 +457,15 @@ function renderShell(): void {
       kbdBtn.type = 'button';
       kbdBtn.className = 'cinema-pill-btn';
       kbdBtn.textContent = '⌨';
-      kbdBtn.title = 'Munculkan keyboard terminal';
-      kbdBtn.setAttribute('aria-label', 'Keyboard terminal');
+      kbdBtn.title = 'Toggle keyboard laptop compact';
+      kbdBtn.setAttribute('aria-label', 'Keyboard laptop terminal');
       kbdBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (cinemaPillEl.classList.contains('dimmed')) {
           wakeCinemaPill();
           return;
         }
-        termCtrl?.focusPrompt();
+        termCtrl?.toggleLaptopKbd();
         wakeCinemaPill();
       });
       cinemaPillEl.appendChild(kbdBtn);
@@ -446,6 +521,7 @@ function renderShell(): void {
     } else if (activeTab === 'remote') {
       contextBtn.textContent = '⚙';
       contextBtn.title = 'Pengaturan Touchpad & Gestur';
+      contextBtn.setAttribute('aria-label', 'Pengaturan Touchpad & Gestur');
       contextBtn.classList.remove('dual-pill');
       contextBtn.disabled = false;
     } else {
@@ -458,12 +534,23 @@ function renderShell(): void {
 
   function switchTab(next: ActiveTab): void {
     if (next === activeTab) return;
-    if (activeTab === 'screen') screenCtrl?.onDeactivate();
-    if (activeTab === 'remote') remoteCtrl?.onDeactivate();
+    const prev = activeTab;
+    if (prev === 'screen') screenCtrl?.onDeactivate();
+    if (prev === 'term') termCtrl?.onDeactivate();
+    if (prev === 'remote') remoteCtrl?.onDeactivate();
 
-    document.getElementById(`panel-${activeTab}`)?.classList.remove('active');
+    // Ensure zero-video immediately when leaving Screen for Term (Remote already stops VNC onActivate)
+    if (prev === 'screen' && next === 'term') {
+      void api('/api/vnc/stop', { method: 'POST' }).catch(() => {});
+    }
+
+    document.getElementById(`panel-${prev}`)?.classList.remove('active');
     document.getElementById(`panel-${next}`)?.classList.add('active');
-    tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === next));
+    tabBtns.forEach((b) => {
+      const isSelected = b.dataset.tab === next;
+      b.classList.toggle('active', isSelected);
+      b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    });
 
     activeTab = next;
     try {
@@ -582,6 +669,7 @@ function renderShell(): void {
       }
     },
     onVoiceTranscript: (txt) => void handleVoiceTranscript(txt),
+    onUnauthorized: () => void boot(),
   });
   termCtrl.mount(document.getElementById('panel-term')!);
 
@@ -647,7 +735,7 @@ function renderShell(): void {
     void fetch('/', { cache: 'no-store', credentials: 'same-origin' })
       .then((res) => (res.ok ? res.text() : ''))
       .then((html) => {
-        const match = html.match(/src="(\/assets\/[^"]+\.js)"/);
+        const match = html.match(/<script\b[^>]*type="module"[^>]*src="(\/assets\/[^"]+\.js)"/i);
         if (match && match[1] && match[1] !== currentScriptSrc) {
           window.location.reload();
         }
@@ -656,11 +744,22 @@ function renderShell(): void {
   });
 }
 
+function readPairPinFromUrl(): string | null {
+  const hash = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
+  if (hash) {
+    const hp = new URLSearchParams(hash);
+    const fromHash = hp.get('pair');
+    if (fromHash) return fromHash;
+  }
+  const params = new URLSearchParams(location.search);
+  return params.get('pair');
+}
+
 async function boot(): Promise<void> {
   setupViewportSync();
 
   const params = new URLSearchParams(location.search);
-  const pairPin = params.get('pair');
+  const pairPin = readPairPinFromUrl();
   if (pairPin) {
     const keepTab = parseTabParam(params.get('tab'));
     history.replaceState({}, '', keepTab ? `/?tab=${keepTab}` : '/');
@@ -669,20 +768,23 @@ async function boot(): Promise<void> {
         method: 'POST',
         body: JSON.stringify({ pin: pairPin }),
       });
-    } catch {
-      // fall through
+    } catch (err) {
+      showToast(err instanceof HttpError ? err.message : 'Pairing PIN gagal');
     }
   }
 
+  let me: MeResponse | null = null;
   try {
-    const me = await api<MeResponse>('/api/me');
-    if (me.authenticated) {
-      renderShell();
-    } else {
-      renderLogin(me.hostname);
-    }
+    me = await api<MeResponse>('/api/me');
   } catch {
     renderLogin('Kuroko');
+    return;
+  }
+
+  if (me.authenticated) {
+    renderShell();
+  } else {
+    renderLogin(me.hostname);
   }
 }
 

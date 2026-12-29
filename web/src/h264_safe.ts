@@ -105,8 +105,9 @@ class AnnexBParser {
   }
 
   nextFrame(): { frame: Uint8Array; key: boolean } | null {
-    const start = this.index;
+    let start = this.index;
     let isKey = false;
+    let sawSlice = false;
 
     while (this.index < this.data.length) {
       const seqLen = this.startSeqLen(this.index);
@@ -114,6 +115,7 @@ class AnnexBParser {
         const next = this.nextNalIndex(this.index + 1);
         if (next === -1) return null;
         this.index = next;
+        start = next;
         continue;
       }
 
@@ -122,10 +124,13 @@ class AnnexBParser {
       this.index = next === -1 ? this.data.length : next;
 
       if (key) isKey = true;
-      if (slice) break;
+      if (slice) {
+        sawSlice = true;
+        break;
+      }
     }
 
-    if (start === this.index) return null;
+    if (!sawSlice || start >= this.index) return null;
     return {
       frame: this.data.subarray(start, this.index),
       key: isKey,
@@ -143,6 +148,7 @@ class SafeH264Context {
   private decoder: VideoDecoder | null = null;
   private pendingFrames: PendingVideoFrame[] = [];
   private lastTs = 0;
+  private destroyed = false;
   private readonly onDecoded: () => void;
   private readonly onError: () => void;
 
@@ -193,13 +199,16 @@ class SafeH264Context {
   }
 
   private handleOutput(frame: VideoFrame): void {
+    if (this.destroyed) {
+      try { frame.close(); } catch { /* ignore */ }
+      return;
+    }
     this.onDecoded();
     if (this.pendingFrames.length === 0) {
       try { frame.close(); } catch { /* ignore */ }
       return;
     }
 
-    // Match timestamp cleanly; drain any older dropped frames so renderQ never stalls
     const idx = this.pendingFrames.findIndex((p) => p.timestamp === frame.timestamp);
     if (idx === -1) {
       const first = this.pendingFrames.shift();
@@ -223,13 +232,17 @@ class SafeH264Context {
   }
 
   private handleDecoderError(): void {
+    if (this.destroyed) return;
     this.closeDecoderOnly();
     this.drainAllPending();
     this.onError();
   }
 
   private configureDecoder(profileIdc: number, constraintSet: number, levelIdc: number): boolean {
-    if (typeof VideoDecoder === 'undefined') return false;
+    if (typeof VideoDecoder === 'undefined') {
+      this.onError();
+      return false;
+    }
     try {
       if (!this.decoder || this.decoder.state === 'closed') {
         this.decoder = new VideoDecoder({
@@ -279,18 +292,18 @@ class SafeH264Context {
   }
 
   decode(payload: Uint8Array): PendingVideoFrame | null {
+    if (this.destroyed) return null;
     const parser = new AnnexBParser(payload);
     let result: PendingVideoFrame | null = null;
 
     while (true) {
       const encoded = parser.nextFrame();
-      if (!encoded) break;
-
       if (parser.profileIdc !== null && parser.constraintSet !== null && parser.levelIdc !== null) {
         this.profileIdc = parser.profileIdc;
         this.constraintSet = parser.constraintSet;
         this.levelIdc = parser.levelIdc;
       }
+      if (!encoded) break;
 
       if (!this.decoder || this.decoder.state !== 'configured') {
         if (!encoded.key) continue;
@@ -302,7 +315,6 @@ class SafeH264Context {
         }
       }
 
-      // Guarantee strictly monotonic microsecond timestamps even when multiple slices arrive in 1 tick
       const nowUs = Math.round(performance.now() * 1e3);
       const ts = nowUs > this.lastTs ? nowUs : this.lastTs + 1;
       this.lastTs = ts;
@@ -321,6 +333,7 @@ class SafeH264Context {
         if (i !== -1) this.pendingFrames.splice(i, 1);
         this.finishPending(pending, null);
         this.handleDecoderError();
+        return null;
       }
     }
 
@@ -331,6 +344,7 @@ class SafeH264Context {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.closeDecoderOnly();
     this.drainAllPending();
   }
@@ -346,9 +360,11 @@ class SafeH264Decoder {
   private reportedActive = false;
   private reportedFatal = false;
   private readonly opts: SafeH264Options;
+  private readonly display: RfbDisplayLike | undefined;
 
-  constructor(opts: SafeH264Options) {
+  constructor(opts: SafeH264Options, display?: RfbDisplayLike) {
     this.opts = opts;
+    this.display = display;
   }
 
   private contextKey(x: number, y: number, w: number, h: number): string {
@@ -474,6 +490,15 @@ class SafeH264Decoder {
 
   destroy(): void {
     this.resetAllContexts();
+    const q = this.display?._renderQ;
+    if (q) {
+      for (const item of q) {
+        if (item.type === 'frame' && item.frame?.frame) {
+          try { item.frame.frame.close(); } catch { /* ignore */ }
+          item.frame.frame = null;
+        }
+      }
+    }
   }
 }
 
@@ -481,20 +506,25 @@ export function installSafeH264(
   client: RfbInternals,
   opts: SafeH264Options = {},
 ): SafeH264Handle {
-  const decoder = new SafeH264Decoder(opts);
+  const display = client._display;
+  const decoder = new SafeH264Decoder(opts, display);
 
   if (client._decoders) {
     client._decoders[ENCODING_H264] = decoder;
   }
 
-  // Guard Display._scanRenderQ against recovered/timed-out null VideoFrames so drawImage never throws
-  const display = client._display;
+  // Guard Display._scanRenderQ against recovered/timed-out null VideoFrames across the whole queue
   if (display && typeof display._scanRenderQ === 'function' && !display._kurokoSafeScanPatched) {
     const origScan = display._scanRenderQ.bind(display);
     display._scanRenderQ = () => {
       const q = display._renderQ;
-      while (q && q.length > 0 && q[0].type === 'frame' && q[0].frame?.ready && !q[0].frame.frame) {
-        q.shift();
+      if (q) {
+        for (let i = q.length - 1; i >= 0; i--) {
+          const item = q[i];
+          if (item.type === 'frame' && item.frame?.ready && !item.frame.frame) {
+            q.splice(i, 1);
+          }
+        }
       }
       origScan();
     };

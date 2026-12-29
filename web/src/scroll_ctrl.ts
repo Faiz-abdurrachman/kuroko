@@ -27,6 +27,8 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
   let holdLastTs = 0;
   let holdAccum = 0;
   let holdUp = true;
+  const holdStoppers = new Set<() => void>();
+  let resetRailVisualFn: (() => void) | null = null;
 
   function flushTicks(budget = MAX_TICKS_PER_FRAME): void {
     let emitted = 0;
@@ -40,7 +42,6 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
       opts.emitTick(false);
       emitted += 1;
     }
-    // Cap leftover accumulator so fast bursts stay snappy without queuing stale ticks
     if (Math.abs(accum) > STEP_PX * 3) {
       accum = Math.sign(accum) * STEP_PX * 3;
     }
@@ -60,11 +61,13 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
       holdRaf = 0;
     }
     holdAccum = 0;
+    holdStoppers.forEach((fn) => fn());
   }
 
   function cancel(): void {
     stopMomentum();
     stopHold();
+    resetRailVisualFn?.();
     accum = 0;
   }
 
@@ -75,7 +78,6 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
     const dt = lastSampleTs > 0 ? Math.max(4, Math.min(80, now - lastSampleTs)) : 16;
     lastSampleTs = now;
 
-    // Gentle speed curve: slow glide = 1-line precision, brisk flick = effortless coverage
     const speedBoost = 1 + Math.min(Math.abs(dy) / 26, 1.35);
     const weighted = dy * speedBoost;
     accum += weighted;
@@ -87,11 +89,12 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
 
   function releaseGestureMomentum(): void {
     lastSampleTs = 0;
-    if (Math.abs(velocity) < 0.14) {
-      velocity = 0;
+    const initialVel = velocity;
+    stopMomentum();
+    if (Math.abs(initialVel) < 0.14) {
       return;
     }
-    velocity = Math.max(-2.6, Math.min(2.6, velocity));
+    velocity = Math.max(-2.6, Math.min(2.6, initialVel));
     lastMomentumTs = performance.now();
 
     const step = (ts: number) => {
@@ -101,7 +104,6 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
       accum += velocity * dt;
       flushTicks(3);
 
-      // Exponential friction tuned for natural phone inertia
       const decay = Math.pow(0.91, dt / 16);
       velocity *= decay;
 
@@ -125,8 +127,13 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
       if (!active) return;
       active = false;
       btn.classList.remove('active-scroll');
-      stopHold();
+      if (holdRaf) {
+        window.cancelAnimationFrame(holdRaf);
+        holdRaf = 0;
+      }
+      holdAccum = 0;
     };
+    holdStoppers.add(stop);
 
     const start = () => {
       cancel();
@@ -137,7 +144,6 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
       holdAccum = 0;
       btn.classList.add('active-scroll');
 
-      // Immediate crisp tick on tap
       opts.emitTick(up);
 
       const loop = (ts: number) => {
@@ -149,10 +155,9 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
         holdLastTs = ts;
         const heldMs = ts - holdStartTs;
 
-        // Brief 165ms grace period so a quick tap produces a clean gentle step
         if (heldMs > 165) {
           const ramp = Math.min(1, (heldMs - 165) / 900);
-          const ticksPerSec = 9 + ramp * 19; // Smoothly ramps 9 -> 28 ticks/s
+          const ticksPerSec = 9 + ramp * 19;
           holdAccum += (ticksPerSec * dt) / 1000;
           let emitted = 0;
           while (holdAccum >= 1 && emitted < 2) {
@@ -175,8 +180,14 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
       },
       { passive: false },
     );
-    btn.addEventListener('touchend', stop);
-    btn.addEventListener('touchcancel', stop);
+    btn.addEventListener('touchend', () => {
+      lastTouchTs = Date.now();
+      stop();
+    });
+    btn.addEventListener('touchcancel', () => {
+      lastTouchTs = Date.now();
+      stop();
+    });
 
     btn.addEventListener('mousedown', (e) => {
       if (Date.now() - lastTouchTs < 500) return;
@@ -200,12 +211,28 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
   let railLastX = 0;
   let railLastY = 0;
   let thumbOffset = 0;
+  let railLastTouchTs = 0;
+  let detachRailMouse: (() => void) | null = null;
 
   function setThumbOffset(offset: number): void {
     const maxShift = Math.max(18, railEl.clientHeight * 0.34);
     thumbOffset = Math.max(-maxShift, Math.min(maxShift, offset));
     thumbEl.style.transform = `translate3d(0, ${thumbOffset.toFixed(1)}px, 0)`;
   }
+
+  function resetRailState(): void {
+    if (detachRailMouse) {
+      const cleanup = detachRailMouse;
+      detachRailMouse = null;
+      cleanup();
+    }
+    railDragging = false;
+    railTouchId = null;
+    railEl.classList.remove('active');
+    thumbOffset = 0;
+    thumbEl.style.transform = '';
+  }
+  resetRailVisualFn = resetRailState;
 
   function beginRail(clientX: number, clientY: number): void {
     cancel();
@@ -232,12 +259,16 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
 
   function endRail(): void {
     if (!railDragging) return;
-    railDragging = false;
-    railTouchId = null;
-    railEl.classList.remove('active');
-    thumbOffset = 0;
-    thumbEl.style.transform = '';
+    resetRailState();
     releaseGestureMomentum();
+  }
+
+  function hasRailTouch(list: TouchList): boolean {
+    if (railTouchId === null) return true;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].identifier === railTouchId) return true;
+    }
+    return false;
   }
 
   railEl.addEventListener(
@@ -245,6 +276,7 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
     (e) => {
       e.preventDefault();
       e.stopPropagation();
+      railLastTouchTs = Date.now();
       const t = e.changedTouches[0];
       if (!t) return;
       railTouchId = t.identifier;
@@ -272,27 +304,36 @@ export function createSmoothScroller(opts: SmoothScrollerOptions): SmoothScrolle
 
   railEl.addEventListener('touchend', (e) => {
     e.stopPropagation();
-    endRail();
+    railLastTouchTs = Date.now();
+    if (hasRailTouch(e.changedTouches)) {
+      endRail();
+    }
   });
   railEl.addEventListener('touchcancel', (e) => {
     e.stopPropagation();
-    endRail();
+    railLastTouchTs = Date.now();
+    if (hasRailTouch(e.changedTouches)) {
+      endRail();
+    }
   });
 
   // Mouse support for desktop testing
   railEl.addEventListener('mousedown', (e) => {
+    if (Date.now() - railLastTouchTs < 500) return;
     e.preventDefault();
     e.stopPropagation();
     beginRail(e.clientX, e.clientY);
 
     const onMove = (ev: MouseEvent) => moveRail(ev.clientX, ev.clientY);
-    const onUp = () => {
+    const onUp = () => endRail();
+    detachRailMouse = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
-      endRail();
+      window.removeEventListener('blur', onUp);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
   });
 
   return {

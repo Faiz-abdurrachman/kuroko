@@ -11,14 +11,33 @@ export class HttpError extends Error {
   }
 }
 
+export function storageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function storageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors (e.g. private browsing / quota exceeded)
+  }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const { headers, ...rest } = init ?? {};
+  const mergedHeaders = new Headers(headers);
+  if (!mergedHeaders.has('Content-Type') && rest.body !== undefined) {
+    mergedHeaders.set('Content-Type', 'application/json');
+  }
+
   const res = await fetch(path, {
     credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-    ...init,
+    ...rest,
+    headers: mergedHeaders,
   });
 
   if (!res.ok) {
@@ -34,7 +53,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
   const text = await res.text();
   if (!text) return undefined as T;
-  return JSON.parse(text) as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new HttpError(res.status, 'Respons server tidak valid');
+  }
 }
 
 export function wsUrl(path: string): string {
@@ -50,12 +73,15 @@ export function dismissToast(): void {
 }
 
 export function showToast(message: string): void {
+  const host = document.getElementById('app') || document.body;
   let el = document.getElementById('rd-toast');
   if (!el) {
     el = document.createElement('div');
     el.id = 'rd-toast';
     el.className = 'toast';
-    document.body.appendChild(el);
+    host.appendChild(el);
+  } else if (el.parentElement !== host) {
+    host.appendChild(el);
   }
   el.textContent = message;
   el.classList.add('show');

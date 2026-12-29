@@ -98,6 +98,8 @@ export function createCameraHud(opts: CameraHudOptions): CameraHudController {
   let normX = 0;
   let normY = 0;
   let rafId = 0;
+  let lastTouchTs = 0;
+  let detachMouse: (() => void) | null = null;
 
   function stepAnalog(): void {
     if (!dragging) {
@@ -126,6 +128,11 @@ export function createCameraHud(opts: CameraHudOptions): CameraHudController {
   }
 
   function releaseStick(): void {
+    if (detachMouse) {
+      const cleanup = detachMouse;
+      detachMouse = null;
+      cleanup();
+    }
     dragging = false;
     activeTouchId = null;
     normX = 0;
@@ -150,11 +157,20 @@ export function createCameraHud(opts: CameraHudOptions): CameraHudController {
     }
   }
 
+  function hasActiveTouch(list: TouchList): boolean {
+    if (activeTouchId === null) return true;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].identifier === activeTouchId) return true;
+    }
+    return false;
+  }
+
   stickEl.addEventListener(
     'touchstart',
     (e) => {
       e.preventDefault();
       e.stopPropagation();
+      lastTouchTs = Date.now();
       const t = e.changedTouches[0];
       if (!t) return;
       activeTouchId = t.identifier;
@@ -182,30 +198,40 @@ export function createCameraHud(opts: CameraHudOptions): CameraHudController {
 
   stickEl.addEventListener('touchend', (e) => {
     e.stopPropagation();
-    releaseStick();
+    lastTouchTs = Date.now();
+    if (hasActiveTouch(e.changedTouches)) {
+      releaseStick();
+    }
   });
   stickEl.addEventListener('touchcancel', (e) => {
     e.stopPropagation();
-    releaseStick();
+    lastTouchTs = Date.now();
+    if (hasActiveTouch(e.changedTouches)) {
+      releaseStick();
+    }
   });
 
   // Mouse support for desktop testing
   stickEl.addEventListener('mousedown', (e) => {
+    if (Date.now() - lastTouchTs < 500) return;
     e.preventDefault();
     e.stopPropagation();
+    releaseStick();
     beginStick(e.clientX, e.clientY);
 
     const onMove = (ev: MouseEvent) => {
       if (!dragging) return;
       updateStickVector(ev.clientX, ev.clientY);
     };
-    const onUp = () => {
+    const onUp = () => releaseStick();
+    detachMouse = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
-      releaseStick();
+      window.removeEventListener('blur', onUp);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
   });
 
   function renderTrigger(): void {

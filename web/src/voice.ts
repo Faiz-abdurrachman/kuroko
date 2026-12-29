@@ -83,9 +83,27 @@ function extractWorkspaceNumber(raw: string): string | null {
 export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceIntent {
   const t = rawText.trim().toLowerCase();
 
-  // 1. Switch Kuroko tab (Screen / Term / Remote)
+  // 0. On Term tab, prioritize explicit "kirim/jalankan/run ..." commands
+  if (activeTab === 'term') {
+    const immediate = rawText.trim().match(/^(kirim|jalankan|run)\s+(.+)$/i);
+    if (immediate && !/^(jendela|window|aplikasi)\s+(ke\s+)?laptop\b/i.test(immediate[2])) {
+      return { type: 'send_term', text: immediate[2] };
+    }
+  }
+
+  // 1. Explicit workspace/window number commands before generic tab rules
+  if (/^(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(t)) {
+    const num = extractWorkspaceNumber(t);
+    if (num) return { type: 'hypr', action: 'move_ws_goto', arg: num };
+  }
+  if (/^(layar|screen|workspace|desktop|pindah)\s+(ke\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)$/.test(t)) {
+    const num = extractWorkspaceNumber(t);
+    if (num) return { type: 'hypr', action: 'ws_goto', arg: num };
+  }
+
+  // 2. Switch Kuroko tab (Screen / Term / Remote)
   if (
-    /(pindah|buka|lihat|ke|mode)\s+(ke\s+)?(remote|remot|touchpad)/.test(t) ||
+    /^(pindah|buka|lihat|ke|mode)\s+(ke\s+)?(remote|remot|touchpad)$/.test(t) ||
     t === 'remote' ||
     t === 'remot' ||
     t === 'touchpad'
@@ -94,7 +112,7 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
   }
 
   if (
-    /(pindah|buka|lihat|ke|tampil\w*)\s+(ke\s+)?(screen|layar laptop|layar desktop|desktop)/.test(t) ||
+    /^(pindah|buka|lihat|ke|tampil\w*)\s+(ke\s+)?(screen|layar laptop|layar desktop|desktop)$/.test(t) ||
     t === 'screen' ||
     t === 'layar laptop'
   ) {
@@ -102,60 +120,50 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
   }
 
   if (
-    /(pindah|kembali|ke)\s+(ke\s+)?(terminal|term)/.test(t) ||
+    /^(pindah|kembali|ke)\s+(ke\s+)?(terminal|term)$/.test(t) ||
     (activeTab !== 'term' && (t === 'terminal' || t === 'term'))
   ) {
     return { type: 'tab', tab: 'term' };
   }
 
-  // 2. Orientation toggle
-  if (/(mode\s+)?(landscape|miring|horizontal|lebar)/.test(t) && t.split(/\s+/).length <= 4) {
+  // 3. Orientation toggle
+  if (/^(mode\s+)?(landscape|miring|horizontal|lebar)$/.test(t)) {
     return { type: 'landscape', enable: true };
   }
-  if (/(mode\s+)?(portrait|potret|tegak|vertikal|berdiri)/.test(t) && t.split(/\s+/).length <= 4) {
+  if (/^(mode\s+)?(portrait|potret|tegak|vertikal|berdiri)$/.test(t)) {
     return { type: 'landscape', enable: false };
   }
 
-  // 3. New terminal (tmux session on Term tab, terminal window on Screen tab)
-  if (/(tambah|buka|buat|new)\s+(tab\s+|sesi\s+)?terminal(\s+baru)?/.test(t) || t === 'terminal baru') {
+  // 4. New terminal (tmux session on Term tab, terminal window on Screen tab)
+  if (/^(tambah|buka|buat|new)\s+(tab\s+|sesi\s+)?terminal(\s+baru)?$/.test(t) || t === 'terminal baru') {
     return activeTab === 'term'
       ? { type: 'new_tmux' }
       : { type: 'hypr', action: 'open_terminal' };
   }
 
-  // 4. Dual screen & move active window to workspace (number, empty, left, right)
-  if (/tukar\s+layar|swap\s+(screen|layar)/.test(t)) {
+  // 5. Dual screen & move active window (empty, left, right)
+  if (/\btukar\s+layar\b|\bswap\s+(screen|layar)\b/.test(t)) {
     return { type: 'hypr', action: 'swap_screens' };
   }
-  if (/(kirim|lempar|pindah)\s+(jendela|window|aplikasi)\s+(ke\s+)?laptop/.test(t)) {
+  if (/\b(kirim|lempar|pindah)\s+(jendela|window|aplikasi)\s+(ke\s+)?laptop\b/.test(t)) {
     return { type: 'hypr', action: 'push_to_laptop' };
   }
-  if (/(tarik|ambil|pindah)\s+(jendela|window|aplikasi)\s+(ke\s+)?(hp|phone)/.test(t)) {
+  if (/\b(tarik|ambil|pindah)\s+(jendela|window|aplikasi)\s+(ke\s+)?(hp|phone)\b/.test(t)) {
     return { type: 'hypr', action: 'pull_from_laptop' };
   }
-  if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(t)) {
-    const num = extractWorkspaceNumber(t);
-    if (num) return { type: 'hypr', action: 'move_ws_goto', arg: num };
-  }
-  if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(kosong|baru|empty)/.test(t)) {
+  if (/\b(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(layar\s+|screen\s+|workspace\s+)?(kosong|baru|empty)\b/.test(t)) {
     return { type: 'hypr', action: 'move_ws_empty' };
   }
-  if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(kanan|next)/.test(t)) {
+  if (/\b(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(kanan|next)\b/.test(t)) {
     return { type: 'hypr', action: 'move_ws_next' };
   }
-  if (/(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(kiri|prev)/.test(t)) {
+  if (/\b(pindah|geser)\s+(jendela|window|aplikasi)\s+(ke\s+)?(kiri|prev)\b/.test(t)) {
     return { type: 'hypr', action: 'move_ws_prev' };
-  }
-
-  // 5. Switch Hyprland workspace by number ("layar 2", "screen tiga", "pindah ke 3")
-  if (/(layar|screen|workspace|desktop|pindah)\s+(ke\s+)?(10|[1-9]|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|one|two|three|four|five|six|seven|eight|nine|ten)\b/.test(t)) {
-    const num = extractWorkspaceNumber(t);
-    if (num) return { type: 'hypr', action: 'ws_goto', arg: num };
   }
 
   // 6. Switch Hyprland workspace left / right / empty
   if (
-    /(geser|pindah|ke|layar|screen|workspace|next)\s*(ke\s*)?(kanan|sebelah|berikutnya|next)/.test(t) ||
+    /^(geser|pindah|ke|layar|screen|workspace|next)\s*(ke\s*)?(kanan|sebelah|berikutnya|next)$/.test(t) ||
     t === 'sebelah' ||
     t === 'geser kanan' ||
     (activeTab === 'screen' && (t === 'kanan' || t === 'next'))
@@ -164,52 +172,46 @@ export function parseVoiceCommand(rawText: string, activeTab: ActiveTab): VoiceI
   }
 
   if (
-    /(geser|pindah|ke|layar|screen|workspace|prev)\s*(ke\s*)?(kiri|sebelumnya|prev|back)/.test(t) ||
+    /^(geser|pindah|ke|layar|screen|workspace|prev)\s*(ke\s*)?(kiri|sebelumnya|prev|back)$/.test(t) ||
     t === 'geser kiri' ||
     (activeTab === 'screen' && (t === 'kiri' || t === 'prev' || t === 'balik'))
   ) {
     return { type: 'hypr', action: 'ws_prev' };
   }
 
-  if (/(layar|screen|workspace)\s+(kosong|baru)/.test(t)) {
+  if (/^(layar|screen|workspace)\s+(kosong|baru)$/.test(t)) {
     return { type: 'hypr', action: 'ws_empty' };
   }
 
   // 7. Window focus & Hyprland shortcuts
-  if (/fokus\s+kanan|focus\s+right/.test(t)) return { type: 'hypr', action: 'focus_right' };
-  if (/fokus\s+kiri|focus\s+left/.test(t)) return { type: 'hypr', action: 'focus_left' };
-  if (/fokus\s+atas|focus\s+up/.test(t)) return { type: 'hypr', action: 'focus_up' };
-  if (/fokus\s+bawah|focus\s+down/.test(t)) return { type: 'hypr', action: 'focus_down' };
-  if (/(ganti|switch)\s+(jendela|window)|alt\s*tab/.test(t)) return { type: 'hypr', action: 'cycle_window' };
-  if (/(tambah|buka|buat|new)\s+tab(\s+baru)?/.test(t) || t === 'tab baru') {
+  if (/^fokus\s+kanan$|^focus\s+right$/.test(t)) return { type: 'hypr', action: 'focus_right' };
+  if (/^fokus\s+kiri$|^focus\s+left$/.test(t)) return { type: 'hypr', action: 'focus_left' };
+  if (/^fokus\s+atas$|^focus\s+up$/.test(t)) return { type: 'hypr', action: 'focus_up' };
+  if (/^fokus\s+bawah$|^focus\s+down$/.test(t)) return { type: 'hypr', action: 'focus_down' };
+  if (/^(ganti|switch)\s+(jendela|window)$|^alt\s*tab$/.test(t)) return { type: 'hypr', action: 'cycle_window' };
+  if (/^(tambah|buka|buat|new)\s+tab(\s+baru)?$/.test(t) || t === 'tab baru') {
     return { type: 'hypr', action: 'send_key', arg: 'ctrl_t' };
   }
-  if (/(tutup|hapus|close)\s+tab/.test(t)) {
+  if (/^(tutup|hapus|close)\s+tab$/.test(t)) {
     return { type: 'hypr', action: 'send_key', arg: 'ctrl_w' };
   }
-  if (/(tutup|hapus|close|kill)\s+(jendela|window|aplikasi)/.test(t)) {
+  if (/^(tutup|hapus|close|kill)\s+(jendela|window|aplikasi)$/.test(t)) {
     return { type: 'hypr', action: 'close_window' };
   }
   if (/^(fullscreen|layar penuh|full screen)$/.test(t)) return { type: 'hypr', action: 'fullscreen' };
-  if (/floating|mengambang/.test(t) && t.split(/\s+/).length <= 3) return { type: 'hypr', action: 'toggle_floating' };
-  if (/buka\s+(browser|chrome|chromium|firefox)/.test(t)) return { type: 'hypr', action: 'open_browser' };
-  if (/buka\s+(editor|vscode|code)/.test(t)) return { type: 'hypr', action: 'open_editor' };
-  if (/buka\s+(file|folder|explorer|dolphin)/.test(t)) return { type: 'hypr', action: 'open_files' };
-  if (/buka\s+(menu|aplikasi|launcher|rofi)|cari\s+aplikasi/.test(t)) return { type: 'hypr', action: 'app_launcher' };
-  if (/volume\s+(naik|tambah|keras)|kerasin/.test(t)) return { type: 'hypr', action: 'vol_up' };
-  if (/volume\s+(turun|kurang|kecil)|kecilin/.test(t)) return { type: 'hypr', action: 'vol_down' };
+  if (/^(floating|mengambang)$/.test(t)) return { type: 'hypr', action: 'toggle_floating' };
+  if (/^buka\s+(browser|chrome|chromium|firefox)$/.test(t)) return { type: 'hypr', action: 'open_browser' };
+  if (/^buka\s+(editor|vscode|code)$/.test(t)) return { type: 'hypr', action: 'open_editor' };
+  if (/^buka\s+(file|folder|explorer|dolphin)$/.test(t)) return { type: 'hypr', action: 'open_files' };
+  if (/^buka\s+(menu|aplikasi|launcher|rofi)$|^cari\s+aplikasi$/.test(t)) return { type: 'hypr', action: 'app_launcher' };
+  if (/^volume\s+(naik|tambah|keras)$|^kerasin$/.test(t)) return { type: 'hypr', action: 'vol_up' };
+  if (/^volume\s+(turun|kurang|kecil)$|^kecilin$/.test(t)) return { type: 'hypr', action: 'vol_down' };
   if (/^(mute|bisu|matikan suara)$/.test(t)) return { type: 'hypr', action: 'vol_mute' };
-  if (/kunci\s+layar|lock\s+screen/.test(t)) return { type: 'hypr', action: 'lock' };
+  if (/^kunci\s+layar$|^lock\s+screen$/.test(t)) return { type: 'hypr', action: 'lock' };
 
   // 8. On Screen/Remote tabs, try matching user's live Hyprland binds dynamically
   if (activeTab === 'screen' || activeTab === 'remote') {
     return { type: 'hypr', action: 'match_bind', arg: rawText.trim() };
-  }
-
-  // 9. On Term tab, prefix "kirim ..." or "jalankan ..." executes immediately; otherwise fills prompt
-  const immediate = rawText.trim().match(/^(kirim|jalankan|run)\s+(.+)$/i);
-  if (immediate) {
-    return { type: 'send_term', text: immediate[2] };
   }
 
   return { type: 'dictate', text: rawText.trim() };
@@ -235,22 +237,40 @@ export interface VoiceListener {
 
 export function createVoiceListener(): VoiceListener {
   let rec: SpeechRecognitionLike | null = null;
+  let recGen = 0;
   let recording = false;
+  let starting = false;
   let lastTranscript = '';
   let activeStateCb: ((r: boolean) => void) | null = null;
 
+  function detach(instance: SpeechRecognitionLike): void {
+    instance.onstart = null;
+    instance.onresult = null;
+    instance.onerror = null;
+    instance.onend = null;
+  }
+
   function stop(): void {
+    recGen += 1;
+    const wasBusy = recording || starting;
+    const cb = activeStateCb;
+    activeStateCb = null;
+    recording = false;
+    starting = false;
+    lastTranscript = '';
+
     if (rec) {
+      const instance = rec;
+      rec = null;
+      detach(instance);
       try {
-        rec.stop();
+        instance.stop();
       } catch {
         // ignore
       }
-      rec = null;
     }
-    if (recording) {
-      recording = false;
-      activeStateCb?.(false);
+    if (wasBusy) {
+      cb?.(false);
     }
   }
 
@@ -259,7 +279,7 @@ export function createVoiceListener(): VoiceListener {
     onInterim?: (text: string) => void;
     onFinal: (text: string) => void;
   }): void {
-    if (recording) {
+    if (recording || starting) {
       stop();
       return;
     }
@@ -275,6 +295,8 @@ export function createVoiceListener(): VoiceListener {
       return;
     }
 
+    const myGen = ++recGen;
+    starting = true;
     activeStateCb = callbacks.onStateChange;
     lastTranscript = '';
 
@@ -285,12 +307,15 @@ export function createVoiceListener(): VoiceListener {
       instance.interimResults = true;
 
       instance.onstart = () => {
+        if (myGen !== recGen || rec !== instance) return;
+        starting = false;
         recording = true;
         callbacks.onStateChange(true);
         showToast('Bicara sekarang...');
       };
 
       instance.onresult = (ev) => {
+        if (myGen !== recGen || rec !== instance) return;
         let combined = '';
         for (let i = 0; i < ev.results.length; i += 1) {
           combined += ev.results[i][0].transcript;
@@ -300,8 +325,13 @@ export function createVoiceListener(): VoiceListener {
       };
 
       instance.onerror = (ev) => {
+        if (myGen !== recGen || rec !== instance) return;
+        starting = false;
         recording = false;
+        lastTranscript = '';
+        detach(instance);
         rec = null;
+        activeStateCb = null;
         callbacks.onStateChange(false);
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           showToast('Izinkan akses mikrofon di browser');
@@ -311,12 +341,16 @@ export function createVoiceListener(): VoiceListener {
       };
 
       instance.onend = () => {
+        if (myGen !== recGen || rec !== instance) return;
+        starting = false;
         recording = false;
+        const text = lastTranscript;
+        lastTranscript = '';
+        detach(instance);
         rec = null;
+        activeStateCb = null;
         callbacks.onStateChange(false);
-        if (lastTranscript) {
-          const text = lastTranscript;
-          lastTranscript = '';
+        if (text) {
           callbacks.onFinal(text);
         }
       };
@@ -324,7 +358,10 @@ export function createVoiceListener(): VoiceListener {
       rec = instance;
       instance.start();
     } catch {
+      starting = false;
       recording = false;
+      rec = null;
+      activeStateCb = null;
       callbacks.onStateChange(false);
       showToast('Gagal mulai Voice');
     }
@@ -333,6 +370,6 @@ export function createVoiceListener(): VoiceListener {
   return {
     toggle,
     stop,
-    isRecording: () => recording,
+    isRecording: () => recording || starting,
   };
 }

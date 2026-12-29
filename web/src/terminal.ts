@@ -431,7 +431,16 @@ export function createTerminalPanel(opts: {
     ro.observe(stageEl);
 
     renderMenuSessions();
-    connectSession(currentSession);
+
+    const tryResume = () => {
+      if (!activatedOnce || document.visibilityState === 'hidden') return;
+      if (!socket || socket.readyState === WebSocket.CLOSED) {
+        connectSession(currentSession);
+      }
+    };
+    document.addEventListener('visibilitychange', tryResume);
+    window.addEventListener('pageshow', tryResume);
+    window.addEventListener('online', tryResume);
   }
 
   let activatedOnce = false;
@@ -439,8 +448,21 @@ export function createTerminalPanel(opts: {
     mount,
     onActivate() {
       requestAnimationFrame(() => sendResize());
-      void refreshSessions(!activatedOnce);
-      activatedOnce = true;
+      if (!activatedOnce) {
+        activatedOnce = true;
+        // Fetch live sorted tmux list first so we connect directly to the newest `agy-*` session
+        // instead of opening & discarding a dummy session on cellular connections.
+        void refreshSessions(true).finally(() => {
+          if (!socket && !intentionalClose) {
+            connectSession(currentSession);
+          }
+        });
+        return;
+      }
+      if (!socket || socket.readyState === WebSocket.CLOSED) {
+        connectSession(currentSession);
+      }
+      void refreshSessions(false);
     },
     fit: sendResize,
     createNewSession,

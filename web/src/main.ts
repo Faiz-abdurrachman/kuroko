@@ -211,13 +211,31 @@ function renderLogin(hostname: string): void {
   });
 }
 
+const LAST_TAB_KEY = 'kuroko_last_tab';
+
+function parseTabParam(raw: string | null): ActiveTab | null {
+  if (raw === 'screen' || raw === 'term' || raw === 'remote') return raw;
+  return null;
+}
+
+function resolveInitialTab(): ActiveTab {
+  const fromUrl = parseTabParam(new URLSearchParams(location.search).get('tab'));
+  if (fromUrl) return fromUrl;
+  try {
+    const saved = parseTabParam(localStorage.getItem(LAST_TAB_KEY));
+    if (saved) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'screen';
+}
+
 function renderShell(): void {
-  // Screen-First default
-  let activeTab: ActiveTab = 'screen';
+  let activeTab: ActiveTab = resolveInitialTab();
   let activeWsId = 1;
   let dualActive = false;
-  let screenOnline = true;
-  let termOnline = true;
+  let screenOnline = false;
+  let termOnline = false;
   let remoteOnline = false;
   let termCtrl: TerminalController | null = null;
   let screenCtrl: ScreenController | null = null;
@@ -249,11 +267,11 @@ function renderShell(): void {
     <div class="shell">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="status-dot online" id="top-dot"></span>
+          <span class="status-dot offline" id="top-dot"></span>
           <div class="tab-switch" role="tablist">
-            <button type="button" class="tab-btn active" data-tab="screen">Screen</button>
-            <button type="button" class="tab-btn" data-tab="term">Term</button>
-            <button type="button" class="tab-btn" data-tab="remote">Remote</button>
+            <button type="button" class="tab-btn${activeTab === 'screen' ? ' active' : ''}" data-tab="screen">Screen</button>
+            <button type="button" class="tab-btn${activeTab === 'term' ? ' active' : ''}" data-tab="term">Term</button>
+            <button type="button" class="tab-btn${activeTab === 'remote' ? ' active' : ''}" data-tab="remote">Remote</button>
           </div>
         </div>
         <div class="topbar-right">
@@ -265,9 +283,9 @@ function renderShell(): void {
       </header>
       <div id="cinema-pill" class="cinema-pill" role="toolbar" aria-label="Kontrol Fullscreen"></div>
       <main class="workspace">
-        <section class="panel active" id="panel-screen"></section>
-        <section class="panel" id="panel-term"></section>
-        <section class="panel" id="panel-remote"></section>
+        <section class="panel${activeTab === 'screen' ? ' active' : ''}" id="panel-screen"></section>
+        <section class="panel${activeTab === 'term' ? ' active' : ''}" id="panel-term"></section>
+        <section class="panel${activeTab === 'remote' ? ' active' : ''}" id="panel-remote"></section>
       </main>
     </div>
   `;
@@ -419,8 +437,10 @@ function renderShell(): void {
     if (wsId !== undefined) activeWsId = wsId;
     if (isDual !== undefined) dualActive = isDual;
     if (activeTab === 'term') {
-      contextBtn.textContent = `${termCtrl?.getCurrentSession() || 'vibe'}▾`;
-      contextBtn.title = 'Pilih sesi tmux';
+      const fullName = termCtrl?.getCurrentSession() || 'vibe';
+      contextBtn.textContent =
+        fullName.length > 10 ? `${fullName.slice(0, 8)}…▾` : `${fullName}▾`;
+      contextBtn.title = `Pilih sesi tmux (${fullName})`;
       contextBtn.classList.remove('dual-pill');
       contextBtn.disabled = false;
     } else if (activeTab === 'remote') {
@@ -446,6 +466,11 @@ function renderShell(): void {
     tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === next));
 
     activeTab = next;
+    try {
+      localStorage.setItem(LAST_TAB_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
     updateContextButton();
     syncTopDot();
     if (cinemaActive) {
@@ -551,7 +576,9 @@ function renderShell(): void {
       termOnline = online;
       if (activeTab === 'term') {
         syncTopDot();
-        contextBtn.textContent = `${session}▾`;
+        contextBtn.textContent =
+          session.length > 10 ? `${session.slice(0, 8)}…▾` : `${session}▾`;
+        contextBtn.title = `Pilih sesi tmux (${session})`;
       }
     },
     onVoiceTranscript: (txt) => void handleVoiceTranscript(txt),
@@ -573,8 +600,12 @@ function renderShell(): void {
   });
   remoteCtrl.mount(document.getElementById('panel-remote')!);
 
-  // Immediately connect Screen on launch since Screen is primary
-  screenCtrl.onActivate();
+  // Activate only the initial tab so `?tab=term` (or remembered Term/Remote) stays 100% zero-video
+  updateContextButton();
+  syncTopDot();
+  if (activeTab === 'term') termCtrl.onActivate();
+  else if (activeTab === 'remote') remoteCtrl.onActivate();
+  else screenCtrl.onActivate();
 
   setupViewportSync(handleResizeAndCinema);
   landscapeMql.addEventListener?.('change', handleResizeAndCinema);
@@ -631,7 +662,8 @@ async function boot(): Promise<void> {
   const params = new URLSearchParams(location.search);
   const pairPin = params.get('pair');
   if (pairPin) {
-    history.replaceState({}, '', '/');
+    const keepTab = parseTabParam(params.get('tab'));
+    history.replaceState({}, '', keepTab ? `/?tab=${keepTab}` : '/');
     try {
       await api('/api/login', {
         method: 'POST',

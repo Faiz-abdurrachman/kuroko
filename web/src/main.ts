@@ -1,8 +1,8 @@
 import './styles.css';
 import { api, HttpError, showToast } from './api';
-import { createRemotePanel, RemoteController } from './remote';
-import { createScreenPanel, ScreenController } from './screen';
-import { createTerminalPanel, TerminalController } from './terminal';
+import type { RemoteController } from './remote';
+import type { ScreenController } from './screen';
+import type { TerminalController } from './terminal';
 import { ActiveTab, createVoiceListener, parseVoiceCommand } from './voice';
 
 interface MeResponse {
@@ -508,11 +508,21 @@ function renderShell(): void {
     dotEl.className = `status-dot ${online ? 'online' : 'offline'}`;
   }
 
+  function getFallbackTermSession(): string {
+    try {
+      const saved = localStorage.getItem('rd_tmux_session') || '';
+      if (/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'vibe';
+  }
+
   function updateContextButton(wsId?: number, isDual?: boolean): void {
     if (wsId !== undefined) activeWsId = wsId;
     if (isDual !== undefined) dualActive = isDual;
     if (activeTab === 'term') {
-      const fullName = termCtrl?.getCurrentSession() || 'vibe';
+      const fullName = termCtrl?.getCurrentSession() || getFallbackTermSession();
       contextBtn.textContent =
         fullName.length > 10 ? `${fullName.slice(0, 8)}…▾` : `${fullName}▾`;
       contextBtn.title = `Pilih sesi tmux (${fullName})`;
@@ -529,6 +539,154 @@ function renderShell(): void {
       contextBtn.title = 'Mode layar Mirror / Dual & Kualitas Stream';
       contextBtn.classList.toggle('dual-pill', dualActive);
       contextBtn.disabled = false;
+    }
+  }
+
+  let screenLoadPromise: Promise<ScreenController> | null = null;
+  let termLoadPromise: Promise<TerminalController> | null = null;
+  let remoteLoadPromise: Promise<RemoteController> | null = null;
+
+  function ensureScreen(): Promise<ScreenController> {
+    if (screenCtrl) return Promise.resolve(screenCtrl);
+    if (screenLoadPromise) return screenLoadPromise;
+    const panelEl = document.getElementById('panel-screen')!;
+    panelEl.innerHTML = '<div class="panel-loading">Memuat Screen…</div>';
+    screenLoadPromise = import('./screen')
+      .then(({ createScreenPanel }) => {
+        const ctrl = createScreenPanel({
+          onWorkspaceChange: (wsId, isDual) => updateContextButton(wsId, isDual),
+          onConnectionChange: (online) => {
+            screenOnline = online;
+            if (activeTab === 'screen') syncTopDot();
+          },
+          isAutoCinema: () => autoLandscapeCinema,
+          onToggleAutoCinema: () => {
+            autoLandscapeCinema = !autoLandscapeCinema;
+            landscapeCinemaDismissed = false;
+            try {
+              localStorage.setItem(AUTO_CINEMA_KEY, autoLandscapeCinema ? '1' : '0');
+            } catch {
+              // ignore storage errors
+            }
+            syncCinemaMode();
+            showToast(
+              autoLandscapeCinema
+                ? 'Auto Fullscreen saat Landscape: ON'
+                : 'Auto Fullscreen saat Landscape: OFF',
+            );
+          },
+        });
+        ctrl.mount(panelEl);
+        screenCtrl = ctrl;
+        return ctrl;
+      })
+      .catch((err) => {
+        screenLoadPromise = null;
+        panelEl.innerHTML = '<div class="panel-loading">Gagal memuat Screen</div>';
+        throw err;
+      });
+    return screenLoadPromise;
+  }
+
+  function ensureTerm(): Promise<TerminalController> {
+    if (termCtrl) return Promise.resolve(termCtrl);
+    if (termLoadPromise) return termLoadPromise;
+    const panelEl = document.getElementById('panel-term')!;
+    panelEl.innerHTML = '<div class="panel-loading">Memuat Terminal…</div>';
+    termLoadPromise = import('./terminal')
+      .then(({ createTerminalPanel }) => {
+        const ctrl = createTerminalPanel({
+          voice,
+          onStatus: (online, session) => {
+            termOnline = online;
+            if (activeTab === 'term') {
+              syncTopDot();
+              contextBtn.textContent =
+                session.length > 10 ? `${session.slice(0, 8)}…▾` : `${session}▾`;
+              contextBtn.title = `Pilih sesi tmux (${session})`;
+            }
+          },
+          onVoiceTranscript: (txt) => void handleVoiceTranscript(txt),
+          onUnauthorized: () => void boot(),
+        });
+        ctrl.mount(panelEl);
+        termCtrl = ctrl;
+        return ctrl;
+      })
+      .catch((err) => {
+        termLoadPromise = null;
+        panelEl.innerHTML = '<div class="panel-loading">Gagal memuat Terminal</div>';
+        throw err;
+      });
+    return termLoadPromise;
+  }
+
+  function ensureRemote(): Promise<RemoteController> {
+    if (remoteCtrl) return Promise.resolve(remoteCtrl);
+    if (remoteLoadPromise) return remoteLoadPromise;
+    const panelEl = document.getElementById('panel-remote')!;
+    panelEl.innerHTML = '<div class="panel-loading">Memuat Remote…</div>';
+    remoteLoadPromise = import('./remote')
+      .then(({ createRemotePanel }) => {
+        const ctrl = createRemotePanel({
+          onStatusChange: (connected) => {
+            remoteOnline = connected;
+            if (activeTab === 'remote') syncTopDot();
+          },
+          onWorkspaceChange: (wsId, list, isDual, laptopWs, laptopTitle, phoneTitle) => {
+            activeWsId = wsId;
+            screenCtrl?.updateWorkspaces(wsId, list, isDual, laptopWs, laptopTitle, phoneTitle);
+          },
+          onToggleLandscape: () => {
+            void setLandscapeLock(!lockedLandscape, rotateBtn, handleResizeAndCinema);
+          },
+        });
+        ctrl.mount(panelEl);
+        remoteCtrl = ctrl;
+        return ctrl;
+      })
+      .catch((err) => {
+        remoteLoadPromise = null;
+        panelEl.innerHTML = '<div class="panel-loading">Gagal memuat Remote</div>';
+        throw err;
+      });
+    return remoteLoadPromise;
+  }
+
+  function activateTab(tab: ActiveTab): void {
+    if (tab === 'term') {
+      void ensureTerm()
+        .then((ctrl) => {
+          if (activeTab === 'term') {
+            ctrl.onActivate();
+            updateContextButton();
+            syncTopDot();
+            if (cinemaActive) renderCinemaPill();
+          }
+        })
+        .catch(() => showToast('Gagal memuat modul Terminal'));
+    } else if (tab === 'remote') {
+      void ensureRemote()
+        .then((ctrl) => {
+          if (activeTab === 'remote') {
+            ctrl.onActivate();
+            updateContextButton();
+            syncTopDot();
+            if (cinemaActive) renderCinemaPill();
+          }
+        })
+        .catch(() => showToast('Gagal memuat modul Remote'));
+    } else {
+      void ensureScreen()
+        .then((ctrl) => {
+          if (activeTab === 'screen') {
+            ctrl.onActivate();
+            updateContextButton();
+            syncTopDot();
+            if (cinemaActive) renderCinemaPill();
+          }
+        })
+        .catch(() => showToast('Gagal memuat modul Screen'));
     }
   }
 
@@ -564,9 +722,7 @@ function renderShell(): void {
       renderCinemaPill();
       wakeCinemaPill();
     }
-    if (next === 'term') termCtrl?.onActivate();
-    if (next === 'screen') screenCtrl?.onActivate();
-    if (next === 'remote') remoteCtrl?.onActivate();
+    activateTab(next);
   }
 
   const handleResizeAndCinema = () => {
@@ -632,68 +788,10 @@ function renderShell(): void {
     }
   }
 
-  screenCtrl = createScreenPanel({
-    onWorkspaceChange: (wsId, isDual) => updateContextButton(wsId, isDual),
-    onConnectionChange: (online) => {
-      screenOnline = online;
-      if (activeTab === 'screen') syncTopDot();
-    },
-    isAutoCinema: () => autoLandscapeCinema,
-    onToggleAutoCinema: () => {
-      autoLandscapeCinema = !autoLandscapeCinema;
-      landscapeCinemaDismissed = false;
-      try {
-        localStorage.setItem(AUTO_CINEMA_KEY, autoLandscapeCinema ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
-      syncCinemaMode();
-      showToast(
-        autoLandscapeCinema
-          ? 'Auto Fullscreen saat Landscape: ON'
-          : 'Auto Fullscreen saat Landscape: OFF',
-      );
-    },
-  });
-  screenCtrl.mount(document.getElementById('panel-screen')!);
-
-  termCtrl = createTerminalPanel({
-    voice,
-    onStatus: (online, session) => {
-      termOnline = online;
-      if (activeTab === 'term') {
-        syncTopDot();
-        contextBtn.textContent =
-          session.length > 10 ? `${session.slice(0, 8)}…▾` : `${session}▾`;
-        contextBtn.title = `Pilih sesi tmux (${session})`;
-      }
-    },
-    onVoiceTranscript: (txt) => void handleVoiceTranscript(txt),
-    onUnauthorized: () => void boot(),
-  });
-  termCtrl.mount(document.getElementById('panel-term')!);
-
-  remoteCtrl = createRemotePanel({
-    onStatusChange: (connected) => {
-      remoteOnline = connected;
-      if (activeTab === 'remote') syncTopDot();
-    },
-    onWorkspaceChange: (wsId, list, isDual, laptopWs, laptopTitle, phoneTitle) => {
-      activeWsId = wsId;
-      screenCtrl?.updateWorkspaces(wsId, list, isDual, laptopWs, laptopTitle, phoneTitle);
-    },
-    onToggleLandscape: () => {
-      void setLandscapeLock(!lockedLandscape, rotateBtn, handleResizeAndCinema);
-    },
-  });
-  remoteCtrl.mount(document.getElementById('panel-remote')!);
-
-  // Activate only the initial tab so `?tab=term` (or remembered Term/Remote) stays 100% zero-video
+  // Activate only the initial tab so `?tab=term` (or remembered Term/Remote) stays 100% zero-video and ultra-light
   updateContextButton();
   syncTopDot();
-  if (activeTab === 'term') termCtrl.onActivate();
-  else if (activeTab === 'remote') remoteCtrl.onActivate();
-  else screenCtrl.onActivate();
+  activateTab(activeTab);
 
   setupViewportSync(handleResizeAndCinema);
   landscapeMql.addEventListener?.('change', handleResizeAndCinema);

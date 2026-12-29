@@ -384,6 +384,14 @@ body.kbd-open .sc-toggle-btn {
   border-color: transparent;
 }
 
+.panel-loading {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
 /* Terminal Panel */
 .term-stage {
   flex: 1;

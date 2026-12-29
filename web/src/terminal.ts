@@ -127,10 +127,19 @@ export function createTerminalPanel(opts: {
     probePendingTimer = undefined;
   }
 
+  const textEncoder = new TextEncoder();
+  let lastSentCols = 0;
+  let lastSentRows = 0;
+  let resizeRaf = 0;
+
   function sendRaw(data: string): boolean {
     if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: 'input', data }));
-      return true;
+      try {
+        socket.send(textEncoder.encode(data));
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }
@@ -145,21 +154,43 @@ export function createTerminalPanel(opts: {
     }
   }
 
-  function sendResize(): void {
+  function sendResize(force = false): void {
     if (!term || !fitAddon || !stageEl) return;
     if (stageEl.offsetWidth === 0 || stageEl.offsetHeight === 0) return;
+    const prevCols = term.cols;
+    const prevRows = term.rows;
     const buf = term.buffer.active;
     const atBottom = buf.viewportY >= buf.baseY - 1;
     fitAddon.fit();
-    if (atBottom) {
+    const fitChanged = term.cols !== prevCols || term.rows !== prevRows;
+    if (atBottom && (fitChanged || force)) {
       term.scrollToBottom();
     }
-    if (term.rows > 0) {
+    const wsDelta = term.cols !== lastSentCols || term.rows !== lastSentRows;
+    if (term.rows > 0 && (fitChanged || force)) {
       term.refresh(0, term.rows - 1);
     }
-    if (termActive && socket && socket.readyState === WebSocket.OPEN) {
+    if (termActive && socket && socket.readyState === WebSocket.OPEN && (wsDelta || force)) {
+      lastSentCols = term.cols;
+      lastSentRows = term.rows;
       socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
     }
+  }
+
+  function scheduleResize(): void {
+    if (resizeRaf) return;
+    resizeRaf = window.requestAnimationFrame(() => {
+      resizeRaf = 0;
+      if (
+        termActive &&
+        document.visibilityState !== 'hidden' &&
+        stageEl &&
+        stageEl.offsetWidth > 0 &&
+        stageEl.offsetHeight > 0
+      ) {
+        sendResize(false);
+      }
+    });
   }
 
   function syncSendBtn(): void {
@@ -475,6 +506,8 @@ export function createTerminalPanel(opts: {
     }
     const cols = term.cols || 80;
     const rows = term.rows || 24;
+    lastSentCols = cols;
+    lastSentRows = rows;
 
     if (switchingSession) {
       term.reset();
@@ -506,12 +539,12 @@ export function createTerminalPanel(opts: {
       lastRxTs = Date.now();
       clearProbeTimer();
       opts.onStatus(true, safeName);
-      sendResize();
+      sendResize(false);
       clearSettleResizeTimer();
       settleResizeTimer = window.setTimeout(() => {
         settleResizeTimer = undefined;
         if (myGen === wsGen && socket === ws && termActive && document.visibilityState !== 'hidden') {
-          sendResize();
+          sendResize(false);
         }
       }, 220);
       void refreshSessions();
@@ -1038,7 +1071,7 @@ export function createTerminalPanel(opts: {
       fontSize,
       lineHeight: 1.22,
       cursorBlink: true,
-      scrollback: 5000,
+      scrollback: 1500,
       theme: {
         background: '#07080a',
         foreground: '#eef1f6',
@@ -1296,15 +1329,7 @@ export function createTerminalPanel(opts: {
     stageEl.addEventListener('click', onStageClick);
 
     const ro = new ResizeObserver(() => {
-      if (
-        termActive &&
-        document.visibilityState !== 'hidden' &&
-        stageEl &&
-        stageEl.offsetWidth > 0 &&
-        stageEl.offsetHeight > 0
-      ) {
-        sendResize();
-      }
+      scheduleResize();
     });
     ro.observe(stageEl);
 
@@ -1345,6 +1370,10 @@ export function createTerminalPanel(opts: {
     window.addEventListener('blur', handleBlur);
 
     cleanupListeners = () => {
+      if (resizeRaf) {
+        window.cancelAnimationFrame(resizeRaf);
+        resizeRaf = 0;
+      }
       stopScrollMomentum();
       stopScrollMomentumFn = null;
       emitScrollFn = null;
@@ -1367,7 +1396,7 @@ export function createTerminalPanel(opts: {
     onActivate() {
       termActive = true;
       requestAnimationFrame(() => {
-        if (termActive) sendResize();
+        if (termActive) sendResize(false);
       });
       if (!activatedOnce) {
         activatedOnce = true;
@@ -1395,7 +1424,7 @@ export function createTerminalPanel(opts: {
       popoverBackdropEl?.classList.add('hidden');
       detachSession();
     },
-    fit: sendResize,
+    fit: () => sendResize(false),
     createNewSession,
     sendCommand: (text: string) => {
       sendCommand(text);

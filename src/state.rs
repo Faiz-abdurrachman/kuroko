@@ -3,10 +3,11 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
+    time::Duration,
 };
 use tokio::{
     process::Child,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, RwLock, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +15,7 @@ use crate::{auth::SharedRateLimiter, config::Config};
 
 pub const VIRTUAL_OUTPUT_NAME: &str = "kuroko-phone";
 pub const VIRTUAL_OUTPUT_X: u32 = 5000;
+const MAX_TERM_SESSIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,18 +102,27 @@ pub struct TelegramConfig {
 pub struct AppState {
     pub config: Config,
     pub config_path: PathBuf,
+    pub session_epoch: AtomicU64,
     pub telegram: RwLock<TelegramConfig>,
+    pub notify_save_lock: Mutex<()>,
     pub rate_limiter: SharedRateLimiter,
     pub vnc_child: Mutex<Option<Child>>,
     pub vnc_op_lock: Mutex<()>,
     pub vnc_gpu_active: RwLock<bool>,
+    pub vnc_target_output: RwLock<Option<String>>,
+    pub vnc_bridge_count: AtomicU64,
     pub display_mode: RwLock<DisplayMode>,
     pub display_preset: RwLock<DisplayPreset>,
     pub stream_quality: RwLock<StreamQuality>,
     pub audio_lock: Mutex<()>,
-    pub audio_seq: AtomicU64,
     pub audio_cancel: Mutex<Option<(u64, CancellationToken)>>,
+    pub audio_seq_inner: Mutex<u64>,
     pub audio_runtime: RwLock<AudioRuntimeInfo>,
+    pub mic_lock: Mutex<()>,
+    pub mic_cancel: Mutex<Option<(u64, CancellationToken)>>,
+    pub mic_prev_source: Mutex<Option<String>>,
+    pub term_sem: Arc<Semaphore>,
+    pub remote_cancel: Mutex<Option<(u64, CancellationToken)>>,
     pub port_bridges: Mutex<HashMap<u16, PortBridge>>,
     pub http_client: reqwest::Client,
     pub shutdown: CancellationToken,
@@ -121,6 +132,8 @@ impl AppState {
     pub fn new(config: Config, config_path: PathBuf) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -132,27 +145,49 @@ impl AppState {
         Arc::new(Self {
             config,
             config_path,
+            session_epoch: AtomicU64::new(1),
             telegram: RwLock::new(telegram),
+            notify_save_lock: Mutex::new(()),
             rate_limiter: Mutex::new(Default::default()),
             vnc_child: Mutex::new(None),
             vnc_op_lock: Mutex::new(()),
             vnc_gpu_active: RwLock::new(false),
+            vnc_target_output: RwLock::new(None),
+            vnc_bridge_count: AtomicU64::new(0),
             display_mode: RwLock::new(DisplayMode::Mirror),
             display_preset: RwLock::new(DisplayPreset::Hd),
             stream_quality: RwLock::new(StreamQuality::Smooth),
             audio_lock: Mutex::new(()),
-            audio_seq: AtomicU64::new(1),
             audio_cancel: Mutex::new(None),
+            audio_seq_inner: Mutex::new(1),
             audio_runtime: RwLock::new(AudioRuntimeInfo::default()),
+            mic_lock: Mutex::new(()),
+            mic_cancel: Mutex::new(None),
+            mic_prev_source: Mutex::new(None),
+            term_sem: Arc::new(Semaphore::new(MAX_TERM_SESSIONS)),
+            remote_cancel: Mutex::new(None),
             port_bridges: Mutex::new(HashMap::new()),
             http_client,
             shutdown: CancellationToken::new(),
         })
     }
 
-    /// Cleanly terminate child processes, audio streams, virtual outputs, and active TCP bridges on shutdown.
+    /// Cleanly terminate child processes, audio/mic streams, virtual outputs, and active TCP bridges on shutdown.
     pub async fn cleanup(&self) {
         self.shutdown.cancel();
+
+        if let Some((_, cancel)) = self.remote_cancel.lock().await.take() {
+            cancel.cancel();
+        }
+
+        if let Some((_, cancel)) = self.mic_cancel.lock().await.take() {
+            cancel.cancel();
+        }
+        {
+            let _m = self.mic_lock.lock().await;
+            let prev_src = self.mic_prev_source.lock().await.take();
+            crate::routes::mic::cleanup_virtual_mic_pub(prev_src.as_deref()).await;
+        }
 
         if let Some((_, cancel)) = self.audio_cancel.lock().await.take() {
             cancel.cancel();
@@ -174,7 +209,10 @@ impl AppState {
         let mut vnc = self.vnc_child.lock().await;
         if let Some(mut child) = vnc.take() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
+        *self.vnc_target_output.write().await = None;
+        *self.vnc_gpu_active.write().await = false;
         drop(vnc);
 
         // Always inspect live monitors and rescue workspaces before removing any leftover virtual output

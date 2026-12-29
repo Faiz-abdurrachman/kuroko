@@ -3,13 +3,15 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
+    fmt,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 /// Persistent configuration stored with 0600 permissions at ~/.config/kuroko/config.toml.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub bind_addr: String,
     pub port: u16,
@@ -25,26 +27,51 @@ pub struct Config {
     pub voice_trigger_cmd: Option<String>,
 }
 
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("port", &self.port)
+            .field("pin", &"[REDACTED]")
+            .field("hmac_secret", &"[REDACTED]")
+            .field("root_dir", &self.root_dir)
+            .field("vnc_port", &self.vnc_port)
+            .field(
+                "telegram_bot_token",
+                &self.telegram_bot_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("voice_trigger_cmd", &self.voice_trigger_cmd)
+            .finish()
+    }
+}
+
 impl Config {
-    /// Load existing config or generate a fresh one with 0600 permissions.
+    /// Load existing config or generate a fresh loopback-bound config with 0600 permissions.
     pub fn load_or_create() -> Result<(Self, PathBuf, bool)> {
         let home = home_dir()?;
         let config_dir = home.join(".config").join("kuroko");
         let config_path = config_dir.join("config.toml");
 
         if config_path.exists() {
-            let raw = fs::read_to_string(&config_path)
-                .with_context(|| format!("failed reading {}", config_path.display()))?;
-            let cfg: Self = toml::from_str(&raw)
-                .with_context(|| format!("failed parsing {}", config_path.display()))?;
+            let cfg = Self::load_from(&config_path)?;
+            if let Ok(meta) = fs::metadata(&config_path) {
+                let mode = meta.permissions().mode();
+                if mode & 0o077 != 0 {
+                    let _ = fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600));
+                }
+            }
             return Ok((cfg, config_path, false));
         }
 
-        fs::create_dir_all(&config_dir)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&config_dir)
             .with_context(|| format!("failed creating {}", config_dir.display()))?;
 
         let cfg = Self {
-            bind_addr: "0.0.0.0".to_owned(),
+            bind_addr: "127.0.0.1".to_owned(),
             port: 8787,
             pin: generate_pin(),
             hmac_secret: generate_secret(),
@@ -59,13 +86,47 @@ impl Config {
         Ok((cfg, config_path, true))
     }
 
-    /// Persist config safely with owner-only (0600) permissions.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        let cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
+        if cfg.pin.trim().is_empty() {
+            anyhow::bail!("config pin must not be empty ({})", path.display());
+        }
+        if cfg.hmac_secret.trim().is_empty() {
+            anyhow::bail!("config hmac_secret must not be empty ({})", path.display());
+        }
+        Ok(cfg)
+    }
+
+    /// Persist config atomically with owner-only (0600) permissions and no world-readable window.
     pub fn save(&self, path: &Path) -> Result<()> {
         let serialized = toml::to_string_pretty(self).context("failed serializing config")?;
-        fs::write(path, serialized)
-            .with_context(|| format!("failed writing {}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed chmod 0600 {}", path.display()))?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("failed opening temp config {}", tmp_path.display()))?;
+        file.write_all(serialized.as_bytes())
+            .with_context(|| format!("failed writing temp config {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed syncing temp config {}", tmp_path.display()))?;
+        drop(file);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed chmod 0600 {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed replacing {}", path.display()))?;
         Ok(())
     }
 
@@ -106,9 +167,8 @@ pub fn resolve_scoped_path(
         }
     };
 
-    let canonical_target = fs::canonicalize(&target).map_err(|_| {
-        crate::error::AppError::NotFound(format!("Path not found: {}", target.display()))
-    })?;
+    let canonical_target = fs::canonicalize(&target)
+        .map_err(|_| crate::error::AppError::NotFound("Path not found".to_owned()))?;
 
     if !canonical_target.starts_with(&canonical_root) {
         return Err(crate::error::AppError::Forbidden(

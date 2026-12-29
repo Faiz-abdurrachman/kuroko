@@ -7,9 +7,9 @@ mod state;
 mod wayland_input;
 
 use anyhow::{Context, Result};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     config::Config,
@@ -44,7 +44,12 @@ async fn main() -> Result<()> {
                 cfg_path.display()
             );
         };
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .context("failed building HTTP client")?;
         send_telegram_message(&client, token, chat_id, &msg)
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -55,15 +60,15 @@ async fn main() -> Result<()> {
     if args.iter().any(|a| a == "--info") {
         let ts = query_tailscale().await;
         println!("Config   : {}", cfg_path.display());
-        println!("Port     : {}", cfg.port);
+        println!("Bind     : {}:{}", cfg.bind_addr, cfg.port);
         println!("PIN      : {}", cfg.pin);
         if let Some(ip) = &ts.ip {
-            println!("Tailscale: http://{ip}:{}/?pair={}", cfg.port, cfg.pin);
+            println!("Tailscale: http://{ip}:{} (gunakan MagicDNS HTTPS lebih aman)", cfg.port);
         } else {
             println!("Tailscale: not logged in (run: sudo tailscale up)");
         }
         if let Some(dns) = &ts.dns_name {
-            println!("MagicDNS : https://{dns}/?pair={}", cfg.pin);
+            println!("MagicDNS : https://{dns}/#pair={}", cfg.pin);
         }
         println!("Local    : http://127.0.0.1:{}", cfg.port);
         return Ok(());
@@ -84,6 +89,11 @@ async fn main() -> Result<()> {
     let addr: SocketAddr = bind_str
         .parse()
         .with_context(|| format!("invalid bind address {bind_str}"))?;
+    if !addr.ip().is_loopback() {
+        warn!(
+            "Binding to non-loopback address {addr} over plaintext HTTP; prefer 127.0.0.1 behind Tailscale Serve"
+        );
+    }
 
     let state = AppState::new(cfg.clone(), cfg_path.clone());
     let router = build_router(state.clone());
@@ -98,24 +108,30 @@ async fn main() -> Result<()> {
     info!("Kuroko listening on http://{addr}");
     info!("Config path: {}", cfg_path.display());
     if let Some(ip) = ts.ip {
-        info!("Tailscale URL: http://{ip}:{}", cfg.port);
+        info!("Tailscale IP: {ip}");
     }
     if let Some(dns) = ts.dns_name {
         info!("Tailscale MagicDNS: https://{dns}");
     }
 
     let shutdown_state = state.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            info!("Shutting down Kuroko cleanly...");
-            shutdown_state.cleanup().await;
-        })
-        .await
-        .context("server exited with error")?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ClientAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        info!("Shutting down Kuroko cleanly...");
+        shutdown_state.cleanup().await;
+    })
+    .await
+    .context("server exited with error")?;
 
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClientAddr(pub SocketAddr);
 
 struct NoDelayListener(TcpListener);
 
@@ -134,6 +150,14 @@ impl axum::serve::Listener for NoDelayListener {
     }
 }
 
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelayListener>>
+    for ClientAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelayListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -141,10 +165,13 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => {
+                std::future::pending::<()>().await;
+            }
         }
     };
 

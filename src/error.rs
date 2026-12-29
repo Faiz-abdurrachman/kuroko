@@ -1,10 +1,11 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
 use thiserror::Error;
+use tracing::error;
 
 /// Unified application error mapped cleanly to HTTP responses.
 #[derive(Debug, Error)]
@@ -30,16 +31,47 @@ pub enum AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let status = match &self {
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        let body = Json(json!({ "error": self.to_string() }));
-        (status, body).into_response()
+        match &self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": self.to_string() })),
+            )
+                .into_response(),
+            Self::RateLimited(retry_secs) => {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": self.to_string() })),
+                )
+                    .into_response();
+                if let Ok(v) = HeaderValue::from_str(&retry_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                resp
+            }
+            Self::BadRequest(_) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": self.to_string() })),
+            )
+                .into_response(),
+            Self::NotFound(_) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": self.to_string() })),
+            )
+                .into_response(),
+            Self::Forbidden(_) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": self.to_string() })),
+            )
+                .into_response(),
+            Self::Internal(detail) => {
+                error!("Internal error: {detail}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Internal server error" })),
+                )
+                    .into_response()
+            }
+        }
     }
 }
 

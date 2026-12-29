@@ -6,11 +6,17 @@ use axum::{
     response::Response,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{BTreeMap, hash_map::Entry},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
     process::Command,
+    sync::Semaphore,
 };
 use tracing::{info, warn};
 
@@ -19,6 +25,12 @@ use crate::{
     error::AppError,
     state::{AppState, PortBridge},
 };
+
+const MAX_BRIDGES: usize = 16;
+const MAX_BRIDGE_CONNS: usize = 64;
+const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_PREVIEW_REQ_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PREVIEW_RESP_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct PortEntry {
@@ -60,7 +72,15 @@ fn parse_ss_line(line: &str) -> Option<(String, u16, String)> {
 
 pub async fn list_ports(State(state): State<Arc<AppState>>) -> Result<Json<PortsResponse>, AppError> {
     let ts = query_tailscale().await;
-    let out = Command::new("ss").args(["-tlnpH"]).output().await?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("ss").args(["-tlnpH"]).output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("ss command timed out".to_owned()))??;
+    if !out.status.success() {
+        return Err(AppError::Internal("ss command failed".to_owned()));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     let bridges = state.port_bridges.lock().await;
@@ -72,7 +92,6 @@ pub async fn list_ports(State(state): State<Arc<AppState>>) -> Result<Json<Ports
         let Some((addr, port, process)) = parse_ss_line(line) else {
             continue;
         };
-        // Skip internal Kuroko ports and our own bridge ports
         if port == state.config.port
             || port == state.config.vnc_port
             || port == 22
@@ -99,7 +118,10 @@ pub async fn start_bridge(
     State(state): State<Arc<AppState>>,
     Path(target_port): Path<u16>,
 ) -> Result<Json<BridgeResponse>, AppError> {
-    if target_port == state.config.port || target_port == state.config.vnc_port || target_port == 22
+    if target_port == 0
+        || target_port == state.config.port
+        || target_port == state.config.vnc_port
+        || target_port == 22
     {
         return Err(AppError::Forbidden(
             "Cannot bridge protected system port".to_owned(),
@@ -107,7 +129,11 @@ pub async fn start_bridge(
     }
 
     let ts = query_tailscale().await;
-    let bind_ip = ts.ip.unwrap_or_else(|| "127.0.0.1".to_owned());
+    let bind_ip = if ts.online {
+        ts.ip.unwrap_or_else(|| "127.0.0.1".to_owned())
+    } else {
+        "127.0.0.1".to_owned()
+    };
 
     {
         let bridges = state.port_bridges.lock().await;
@@ -118,9 +144,18 @@ pub async fn start_bridge(
                 bind_ip,
             }));
         }
+        if bridges.values().any(|b| b.bridge_port == target_port) {
+            return Err(AppError::Forbidden(
+                "Cannot bridge an active bridge port".to_owned(),
+            ));
+        }
+        if bridges.len() >= MAX_BRIDGES {
+            return Err(AppError::BadRequest(
+                "Too many active port bridges".to_owned(),
+            ));
+        }
     }
 
-    // Prefer port + 10000 if in valid range, otherwise pick an ephemeral OS port on tailscale IP
     let preferred = target_port.checked_add(10_000).unwrap_or(0);
     let listener = match TcpListener::bind(format!("{bind_ip}:{preferred}")).await {
         Ok(l) => l,
@@ -130,7 +165,29 @@ pub async fn start_bridge(
     let bridge_port = actual_addr.port();
 
     let cancel = state.shutdown.child_token();
+    {
+        let mut bridges = state.port_bridges.lock().await;
+        match bridges.entry(target_port) {
+            Entry::Occupied(existing) => {
+                // Another concurrent request won the race; drop our extra listener immediately.
+                drop(listener);
+                return Ok(Json(BridgeResponse {
+                    target_port,
+                    bridge_port: existing.get().bridge_port,
+                    bind_ip,
+                }));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(PortBridge {
+                    bridge_port,
+                    cancel: cancel.clone(),
+                });
+            }
+        }
+    }
+
     let task_cancel = cancel.clone();
+    let conn_sem = Arc::new(Semaphore::new(MAX_BRIDGE_CONNS));
 
     tokio::spawn(async move {
         info!("Tailscale TCP bridge active: {bind_ip}:{bridge_port} -> 127.0.0.1:{target_port}");
@@ -141,12 +198,24 @@ pub async fn start_bridge(
                     let Ok((mut inbound, _)) = accept_res else {
                         break;
                     };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(inbound);
+                        continue;
+                    };
                     tokio::spawn(async move {
-                        match TcpStream::connect(("127.0.0.1", target_port)).await {
-                            Ok(mut outbound) => {
-                                let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+                        let _permit = permit;
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            TcpStream::connect(("127.0.0.1", target_port)),
+                        ).await {
+                            Ok(Ok(mut outbound)) => {
+                                let _ = tokio::time::timeout(
+                                    BRIDGE_IDLE_TIMEOUT,
+                                    copy_bidirectional(&mut inbound, &mut outbound),
+                                ).await;
                             }
-                            Err(e) => warn!("bridge upstream 127.0.0.1:{target_port} failed: {e}"),
+                            Ok(Err(e)) => warn!("bridge upstream 127.0.0.1:{target_port} failed: {e}"),
+                            Err(_) => warn!("bridge upstream 127.0.0.1:{target_port} connect timed out"),
                         }
                     });
                 }
@@ -154,14 +223,6 @@ pub async fn start_bridge(
         }
         info!("Tailscale TCP bridge stopped for :{target_port}");
     });
-
-    state.port_bridges.lock().await.insert(
-        target_port,
-        PortBridge {
-            bridge_port,
-            cancel,
-        },
-    );
 
     Ok(Json(BridgeResponse {
         target_port,
@@ -185,49 +246,73 @@ pub async fn preview_root(
     Path(port): Path<u16>,
     req: Request,
 ) -> Result<Response, AppError> {
-    proxy_local_http(state, port, "", req).await
+    proxy_local_http(state, port, req).await
 }
 
 pub async fn preview_path(
     state: State<Arc<AppState>>,
-    Path((port, rest)): Path<(u16, String)>,
+    Path((port, _rest)): Path<(u16, String)>,
     req: Request,
 ) -> Result<Response, AppError> {
-    proxy_local_http(state, port, &rest, req).await
+    proxy_local_http(state, port, req).await
+}
+
+fn raw_preview_suffix(uri_path: &str, port: u16) -> &str {
+    let prefix = format!("/preview/{port}");
+    uri_path
+        .strip_prefix(&prefix)
+        .unwrap_or("")
+        .trim_start_matches('/')
 }
 
 async fn proxy_local_http(
     State(state): State<Arc<AppState>>,
     port: u16,
-    rest: &str,
     req: Request,
 ) -> Result<Response, AppError> {
-    if port == state.config.port || port == state.config.vnc_port || port == 22 {
+    if port == 0 || port == state.config.port || port == state.config.vnc_port || port == 22 {
         return Err(AppError::Forbidden(
             "Cannot proxy protected system port".to_owned(),
         ));
     }
 
+    let suffix = raw_preview_suffix(req.uri().path(), port);
     let query = req
         .uri()
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let target_url = format!("http://127.0.0.1:{port}/{rest}{query}");
+    let target_url = format!("http://127.0.0.1:{port}/{suffix}{query}");
     let method = req.method().clone();
     let headers = req.headers().clone();
 
-    let body_bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
+    let body_bytes = axum::body::to_bytes(req.into_body(), MAX_PREVIEW_REQ_BYTES)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let mut connection_tokens: Vec<String> = Vec::new();
+    for val in headers.get_all("connection") {
+        if let Ok(s) = val.to_str() {
+            connection_tokens.extend(s.split(',').map(|p| p.trim().to_ascii_lowercase()));
+        }
+    }
 
     let mut outbound = state.http_client.request(method, &target_url);
     for (k, v) in &headers {
         let name = k.as_str();
         if matches!(
             name,
-            "host" | "cookie" | "authorization" | "content-length" | "connection"
-        ) {
+            "host"
+                | "cookie"
+                | "authorization"
+                | "proxy-authorization"
+                | "content-length"
+                | "connection"
+                | "upgrade"
+                | "referer"
+                | "origin"
+        ) || connection_tokens.iter().any(|t| t == name)
+        {
             continue;
         }
         outbound = outbound.header(k, v);
@@ -236,22 +321,50 @@ async fn proxy_local_http(
         outbound = outbound.body(body_bytes);
     }
 
-    let upstream = outbound
+    let mut upstream = outbound
         .send()
         .await
-        .map_err(|e| AppError::BadRequest(format!("Upstream :{port} unreachable: {e}")))?;
+        .map_err(|e| AppError::BadRequest(format!("Upstream :{port} unreachable: {}", e.without_url())))?;
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let resp_headers = upstream.headers().clone();
-    let resp_bytes = upstream
-        .bytes()
+    if let Some(cl) = upstream.content_length()
+        && cl > MAX_PREVIEW_RESP_BYTES as u64
+    {
+        return Err(AppError::BadRequest(
+            "Upstream preview response too large".to_owned(),
+        ));
+    }
+
+    let mut resp_bytes = Vec::new();
+    while let Some(chunk) = upstream
+        .chunk()
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|e| AppError::Internal(e.without_url().to_string()))?
+    {
+        if resp_bytes.len().saturating_add(chunk.len()) > MAX_PREVIEW_RESP_BYTES {
+            return Err(AppError::BadRequest(
+                "Upstream preview response too large".to_owned(),
+            ));
+        }
+        resp_bytes.extend_from_slice(&chunk);
+    }
 
     let mut builder = Response::builder().status(status);
     for (k, v) in &resp_headers {
         let name = k.as_str();
-        if matches!(name, "transfer-encoding" | "connection" | "content-length") {
+        if matches!(
+            name,
+            "transfer-encoding"
+                | "connection"
+                | "content-length"
+                | "set-cookie"
+                | "service-worker-allowed"
+                | "clear-site-data"
+                | "content-security-policy"
+                | "content-security-policy-report-only"
+        ) || name.starts_with("access-control-allow-")
+        {
             continue;
         }
         if let (Ok(hk), Ok(hv)) = (
@@ -261,6 +374,11 @@ async fn proxy_local_http(
             builder = builder.header(hk, hv);
         }
     }
+    // Isolate previewed local apps from Kuroko's origin cookies & /ws/term API.
+    builder = builder.header(
+        "content-security-policy",
+        "sandbox allow-scripts allow-forms",
+    );
 
     builder
         .body(Body::from(resp_bytes))

@@ -748,6 +748,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "http",
+ "libc",
  "mime_guess",
  "portable-pty",
  "rand 0.9.5",

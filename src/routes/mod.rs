@@ -12,8 +12,9 @@ pub mod vnc;
 
 use axum::{
     Router,
-    http::{StatusCode, Uri, header},
-    middleware,
+    extract::Request,
+    http::{HeaderValue, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, delete, get, post},
 };
@@ -26,6 +27,24 @@ use crate::{auth::require_auth, state::AppState};
 #[derive(Embed)]
 #[folder = "web/dist"]
 struct WebAssets;
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let is_preview = req.uri().path().starts_with("/preview/");
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    if !is_preview {
+        headers
+            .entry(header::X_FRAME_OPTIONS)
+            .or_insert_with(|| HeaderValue::from_static("DENY"));
+    }
+    resp
+}
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
@@ -71,6 +90,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/logout", post(auth::logout))
         .merge(protected)
         .fallback(serve_embedded_asset)
+        .layer(middleware::from_fn(security_headers))
         .layer(CompressionLayer::new())
         .with_state(state)
 }
@@ -105,6 +125,7 @@ async fn serve_embedded_asset(uri: Uri) -> Response {
 
     if !path.starts_with("api/")
         && !path.starts_with("ws/")
+        && !path.starts_with("preview/")
         && let Some(index) = WebAssets::get("index.html")
     {
         return (

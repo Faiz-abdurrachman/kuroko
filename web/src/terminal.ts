@@ -237,7 +237,7 @@ export function createTerminalPanel(opts: {
     requestAnimationFrame(() => sendResize());
   }
 
-  function closeLaptopKbd(): void {
+  function closeLaptopKbd(focusNative = false): void {
     if (!laptopKbd) return;
     termKeys.reset();
     laptopKbd.hide();
@@ -248,6 +248,9 @@ export function createTerminalPanel(opts: {
     syncQuickKeysVisibility();
     kbdToggleBtnEl?.classList.remove('active-lock');
     if (popoverKbdBtnEl) popoverKbdBtnEl.textContent = 'Keyboard Laptop';
+    if (focusNative) {
+      term?.focus();
+    }
     requestAnimationFrame(() => sendResize());
   }
 
@@ -974,7 +977,9 @@ export function createTerminalPanel(opts: {
     laptopKbd = createLaptopKeyboard({
       disableCtrlAltChord: true,
       sendRawKey: (keysym, code, down) => termKeys.handleKey(keysym, code, down),
-      onClose: closeLaptopKbd,
+      onClose: () => closeLaptopKbd(false),
+      onSwitchNative: () => closeLaptopKbd(true),
+      switchNativeLabel: '⌨ HP',
     });
     laptopKbd.element.classList.add('term-kbd');
     container.appendChild(laptopKbd.element);

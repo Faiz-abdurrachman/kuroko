@@ -1,6 +1,8 @@
 export interface LaptopKeyboardOptions {
   sendRawKey: (keysym: number, code: string, down: boolean) => void;
   onClose: () => void;
+  onSwitchNative?: () => void;
+  switchNativeLabel?: string;
   onSystemAction?: (action: string) => void;
   layout?: 'compact' | 'full';
   disableCtrlAltChord?: boolean;
@@ -644,6 +646,19 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
     fnScroll.appendChild(buildKeyButton(fk, 'fn', true));
   }
 
+  if (opts.onSwitchNative) {
+    const switchBtn = document.createElement('button');
+    switchBtn.type = 'button';
+    switchBtn.className = 'lk-key fn pinned native-switch';
+    switchBtn.textContent = opts.switchNativeLabel || '⌨ HP';
+    switchBtn.title = 'Kembali ke keyboard HP (ketik manual)';
+    switchBtn.setAttribute('aria-label', 'Kembali ke keyboard HP');
+    switchBtn.addEventListener('click', () => opts.onSwitchNative?.());
+    topBar.append(escBtn, fnScroll, switchBtn);
+  } else {
+    topBar.append(escBtn, fnScroll);
+  }
+
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'lk-key fn pinned close';
@@ -652,7 +667,7 @@ export function createLaptopKeyboard(opts: LaptopKeyboardOptions): LaptopKeyboar
   closeBtn.setAttribute('aria-label', 'Tutup keyboard laptop');
   closeBtn.addEventListener('click', () => opts.onClose());
 
-  topBar.append(escBtn, fnScroll, closeBtn);
+  topBar.appendChild(closeBtn);
   root.appendChild(topBar);
 
   for (const rowSpec of MAIN_ROWS) {

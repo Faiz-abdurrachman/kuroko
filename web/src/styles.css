@@ -577,9 +577,18 @@ body.kbd-open .sc-toggle-btn {
   min-width: 36px;
 }
 
+.lk-key.fn.native-switch {
+  min-width: 48px;
+  padding: 0 8px;
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  font-weight: 600;
+}
+
 .lk-key.fn.close {
-  min-width: 32px;
-  font-size: 14px;
+  min-width: 36px;
+  font-size: 15px;
   color: #fca5a5;
 }
 

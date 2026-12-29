@@ -70,6 +70,9 @@ export interface RemoteController {
   onDeactivate(): void;
   openSettingsMenu(): void;
   refreshState(): Promise<void>;
+  toggleMic(): void;
+  isMicRecording(): boolean;
+  sendEnter(): void;
   updateWorkspaces(activeId: number, workspaces: WorkspaceItem[]): void;
 }
 
@@ -117,6 +120,7 @@ function saveSettings(s: RemoteSettings): void {
 
 export function createRemotePanel(opts: {
   onStatusChange: (connected: boolean) => void;
+  onMicChange?: (active: boolean) => void;
   onWorkspaceChange: (
     activeId: number,
     workspaces: WorkspaceItem[],
@@ -532,6 +536,7 @@ export function createRemotePanel(opts: {
       micBtnKbd.innerHTML = recording ? `${STOP_SVG}<span>Stop</span>` : `${MIC_SVG}<span>VN</span>`;
       micBtnKbd.setAttribute('aria-label', recording ? 'Hentikan VN Mic' : 'Mulai VN Mic');
     }
+    opts.onMicChange?.(recording);
   }
 
   function toggleMic(): void {
@@ -2236,6 +2241,12 @@ export function createRemotePanel(opts: {
     },
     async refreshState() {
       await Promise.all([refreshWorkspaces(), refreshRemoteStatus()]);
+    },
+    toggleMic,
+    isMicRecording: () => virtualMic.isActive(),
+    sendEnter() {
+      sendRawKey('Enter', true);
+      window.setTimeout(() => sendRawKey('Enter', false), 35);
     },
     updateWorkspaces(activeId, list) {
       activeWs = activeId;

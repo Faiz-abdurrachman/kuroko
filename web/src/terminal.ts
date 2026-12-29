@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import { api, dismissToast, showToast, storageGet, storageSet, wsUrl } from './api';
 import { createLaptopKeyboard, LaptopKeyboardController } from './laptop_kbd';
 import { createTermKeyTranslator } from './term_keys';
+import type { VirtualMicStreamer } from './mic_stream';
 import { MIC_SVG, STOP_SVG, VoiceListener } from './voice';
 
 const KBD_SVG =
@@ -23,6 +24,9 @@ export interface TerminalController {
   fit(): void;
   createNewSession(): void;
   sendCommand(text: string): void;
+  sendEnter(): void;
+  toggleVirtualMic(): void;
+  isVirtualMicRecording(): boolean;
   setPromptText(text: string): void;
   openMenu(): void;
   getCurrentSession(): string;
@@ -54,6 +58,7 @@ export function createTerminalPanel(opts: {
   voice: VoiceListener;
   onStatus: (online: boolean, session: string) => void;
   onVoiceTranscript: (text: string) => void;
+  onMicChange?: (active: boolean) => void;
   onUnauthorized?: () => void;
 }): TerminalController {
   let term: Terminal | null = null;
@@ -1344,6 +1349,7 @@ export function createTerminalPanel(opts: {
       if (!termActive) return;
       if (document.visibilityState === 'hidden') {
         opts.voice.stop();
+        virtualMic?.stop();
         stopAllRepeats();
         laptopKbd?.resetModifiers();
         termKeys.reset();
@@ -1355,6 +1361,7 @@ export function createTerminalPanel(opts: {
     const handlePageHide = () => {
       if (!termActive) return;
       opts.voice.stop();
+      virtualMic?.stop();
       stopAllRepeats();
       laptopKbd?.resetModifiers();
       termKeys.reset();
@@ -1396,6 +1403,40 @@ export function createTerminalPanel(opts: {
     };
   }
 
+  let virtualMic: VirtualMicStreamer | null = null;
+  let virtualMicLoad: Promise<VirtualMicStreamer> | null = null;
+
+  function ensureVirtualMic(): Promise<VirtualMicStreamer> {
+    if (virtualMic) return Promise.resolve(virtualMic);
+    if (virtualMicLoad) return virtualMicLoad;
+    virtualMicLoad = import('./mic_stream')
+      .then(({ createVirtualMicStreamer }) => {
+        virtualMic = createVirtualMicStreamer();
+        return virtualMic;
+      })
+      .catch((err) => {
+        virtualMicLoad = null;
+        throw err;
+      });
+    return virtualMicLoad;
+  }
+
+  function toggleVirtualMic(): void {
+    void ensureVirtualMic()
+      .then((mic) =>
+        mic.toggle((active) => {
+          opts.onMicChange?.(active);
+        }),
+      )
+      .catch(() => showToast('Gagal memuat modul mic'));
+  }
+
+  function sendEnter(): void {
+    if (!sendRaw('\r')) {
+      showToast('Terminal terputus — coba lagi sebentar');
+    }
+  }
+
   return {
     mount,
     onActivate() {
@@ -1423,6 +1464,7 @@ export function createTerminalPanel(opts: {
     onDeactivate() {
       termActive = false;
       opts.voice.stop();
+      virtualMic?.stop();
       stopAllRepeats();
       laptopKbd?.resetModifiers();
       termKeys.reset();
@@ -1434,6 +1476,9 @@ export function createTerminalPanel(opts: {
     sendCommand: (text: string) => {
       sendCommand(text);
     },
+    sendEnter,
+    toggleVirtualMic,
+    isVirtualMicRecording: () => virtualMic?.isActive() ?? false,
     setPromptText,
     openMenu() {
       if (popoverBackdropEl?.classList.contains('hidden')) dismissToast();
@@ -1451,6 +1496,7 @@ export function createTerminalPanel(opts: {
     destroy() {
       termActive = false;
       opts.voice.stop();
+      virtualMic?.stop();
       stopAllRepeats();
       laptopKbd?.destroy();
       laptopKbd = null;

@@ -2065,6 +2065,30 @@ body.cinema-mode.force-landscape .cinema-pill {
   background: rgba(255, 255, 255, 0.16);
 }
 
+.cinema-pill-btn svg {
+  width: 14px;
+  height: 14px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+}
+
+.cinema-pill-btn.mic {
+  padding: 0 8px;
+}
+
+.cinema-pill-btn.recording {
+  background: #dc2626;
+  color: #fff;
+}
+
+.cinema-pill-btn.enter {
+  background: rgba(238, 241, 246, 0.18);
+  color: #fff;
+  min-width: 34px;
+  font-size: 13.5px;
+}
+
 body.cinema-mode .topbar,
 body.cinema-mode .screen-ws-row,
 body.cinema-mode .prompt-bar,

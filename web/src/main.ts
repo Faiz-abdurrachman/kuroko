@@ -3,7 +3,7 @@ import { api, HttpError, showToast } from './api';
 import type { RemoteController } from './remote';
 import type { ScreenController } from './screen';
 import type { TerminalController } from './terminal';
-import { ActiveTab, createVoiceListener, parseVoiceCommand } from './voice';
+import { ActiveTab, createVoiceListener, MIC_SVG, parseVoiceCommand, STOP_SVG } from './voice';
 
 interface MeResponse {
   authenticated: boolean;
@@ -395,14 +395,29 @@ function renderShell(): void {
   const cinemaPillEl = document.getElementById('cinema-pill') as HTMLElement;
   const tabBtns = appEl.querySelectorAll<HTMLButtonElement>('.tab-btn');
 
+  let cinemaMicBtnEl: HTMLButtonElement | null = null;
+  let micRecording = false;
+
   function wakeCinemaPill(): void {
     cinemaPillEl.classList.remove('dimmed');
     window.clearTimeout(pillDimTimer);
-    if (cinemaActive) {
+    if (cinemaActive && !micRecording) {
       pillDimTimer = window.setTimeout(() => {
         cinemaPillEl.classList.add('dimmed');
       }, 2800);
     }
+  }
+
+  function syncCinemaMic(active: boolean): void {
+    micRecording = active;
+    if (cinemaMicBtnEl) {
+      cinemaMicBtnEl.classList.toggle('recording', active);
+      cinemaMicBtnEl.innerHTML = active ? STOP_SVG : MIC_SVG;
+      const label = active ? 'Hentikan rekam suara agy' : 'Rekam suara ke agy (VN)';
+      cinemaMicBtnEl.title = label;
+      cinemaMicBtnEl.setAttribute('aria-label', label);
+    }
+    wakeCinemaPill();
   }
 
   function exitCinemaMode(): void {
@@ -421,6 +436,12 @@ function renderShell(): void {
 
   function renderCinemaPill(): void {
     cinemaPillEl.innerHTML = '';
+    micRecording =
+      activeTab === 'screen'
+        ? (screenCtrl?.isMicRecording() ?? false)
+        : activeTab === 'term'
+          ? (termCtrl?.isVirtualMicRecording() ?? false)
+          : (remoteCtrl?.isMicRecording() ?? false);
 
     const exitBtn = document.createElement('button');
     exitBtn.type = 'button';
@@ -437,6 +458,37 @@ function renderShell(): void {
       exitCinemaMode();
     });
     cinemaPillEl.appendChild(exitBtn);
+
+    const micBtn = document.createElement('button');
+    micBtn.type = 'button';
+    micBtn.className = `cinema-pill-btn mic${micRecording ? ' recording' : ''}`;
+    micBtn.innerHTML = micRecording ? STOP_SVG : MIC_SVG;
+    const micLabel = micRecording ? 'Hentikan rekam suara agy' : 'Rekam suara ke agy (VN)';
+    micBtn.title = micLabel;
+    micBtn.setAttribute('aria-label', micLabel);
+    micBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (activeTab === 'screen') screenCtrl?.toggleMic();
+      else if (activeTab === 'term') termCtrl?.toggleVirtualMic();
+      else remoteCtrl?.toggleMic();
+      wakeCinemaPill();
+    });
+    cinemaMicBtnEl = micBtn;
+
+    const enterBtn = document.createElement('button');
+    enterBtn.type = 'button';
+    enterBtn.className = 'cinema-pill-btn enter';
+    enterBtn.textContent = '↵';
+    enterBtn.title = 'Enter';
+    enterBtn.setAttribute('aria-label', 'Enter');
+    enterBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (activeTab === 'screen') screenCtrl?.sendEnter();
+      else if (activeTab === 'term') termCtrl?.sendEnter();
+      else remoteCtrl?.sendEnter();
+      wakeCinemaPill();
+    });
+    cinemaPillEl.append(micBtn, enterBtn);
 
     if (activeTab === 'screen') {
       const fitMode = screenCtrl?.getFitMode() ?? 'fit';
@@ -588,6 +640,9 @@ function renderShell(): void {
             screenOnline = online;
             if (activeTab === 'screen') syncTopDot();
           },
+          onMicChange: (active) => {
+            if (activeTab === 'screen') syncCinemaMic(active);
+          },
           isAutoCinema: () => autoLandscapeCinema,
           onToggleAutoCinema: () => {
             autoLandscapeCinema = !autoLandscapeCinema;
@@ -636,6 +691,9 @@ function renderShell(): void {
             }
           },
           onVoiceTranscript: (txt) => void handleVoiceTranscript(txt),
+          onMicChange: (active) => {
+            if (activeTab === 'term') syncCinemaMic(active);
+          },
           onUnauthorized: () => void boot(),
         });
         ctrl.mount(panelEl);
@@ -661,6 +719,9 @@ function renderShell(): void {
           onStatusChange: (connected) => {
             remoteOnline = connected;
             if (activeTab === 'remote') syncTopDot();
+          },
+          onMicChange: (active) => {
+            if (activeTab === 'remote') syncCinemaMic(active);
           },
           onWorkspaceChange: (wsId, list, isDual, laptopWs, laptopTitle, phoneTitle) => {
             activeWsId = wsId;
@@ -745,6 +806,7 @@ function renderShell(): void {
     } catch {
       // ignore storage errors
     }
+    syncCinemaMic(false);
     updateContextButton();
     syncTopDot();
     if (cinemaActive) {

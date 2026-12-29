@@ -136,6 +136,9 @@ export interface ScreenController {
   toggleFitMode(): FitMode;
   onCinemaChange(active: boolean): void;
   toggleMediaPlayPause(): void;
+  toggleMic(): void;
+  isMicRecording(): boolean;
+  sendEnter(): void;
   updateWorkspaces(
     activeId: number,
     workspaces: WorkspaceItem[],
@@ -149,6 +152,7 @@ export interface ScreenController {
 export function createScreenPanel(opts: {
   onWorkspaceChange: (activeId: number, dualActive: boolean, laptopWsId: number | null) => void;
   onConnectionChange?: (online: boolean) => void;
+  onMicChange?: (active: boolean) => void;
   isAutoCinema?: () => boolean;
   onToggleAutoCinema?: () => void;
 }): ScreenController {
@@ -167,6 +171,7 @@ export function createScreenPanel(opts: {
   let typeInputEl: HTMLInputElement | null = null;
   let laptopKbd: LaptopKeyboardController | null = null;
   let closeLaptopKbdFn: (() => void) | null = null;
+  let toggleMicFn: (() => void) | null = null;
 
   let activeWs = 1;
   let laptopWsId: number | null = null;
@@ -1398,18 +1403,22 @@ export function createScreenPanel(opts: {
     const dock = document.createElement('div');
     dock.className = 'prompt-bar';
 
+    const toggleMic = () => {
+      void virtualMic.toggle((active) => {
+        micBtnEl?.classList.toggle('recording', active);
+        if (micBtnEl) micBtnEl.innerHTML = active ? STOP_SVG : MIC_SVG;
+        opts.onMicChange?.(active);
+      });
+    };
+    toggleMicFn = toggleMic;
+
     micBtnEl = document.createElement('button');
     micBtnEl.type = 'button';
     micBtnEl.className = 'btn mic-btn';
     micBtnEl.innerHTML = MIC_SVG;
-    micBtnEl.title = 'Mic iPhone langsung ke agy (Ctrl+Alt / F5)';
+    micBtnEl.title = 'Mic HP langsung ke agy (Ctrl+Alt / F5)';
     micBtnEl.setAttribute('aria-label', 'agy Virtual Mic');
-    micBtnEl.addEventListener('click', () => {
-      void virtualMic.toggle((active) => {
-        micBtnEl?.classList.toggle('recording', active);
-        if (micBtnEl) micBtnEl.innerHTML = active ? STOP_SVG : MIC_SVG;
-      });
-    });
+    micBtnEl.addEventListener('click', toggleMic);
 
     const sendBtn = document.createElement('button');
     sendBtn.type = 'button';
@@ -1765,6 +1774,20 @@ export function createScreenPanel(opts: {
     },
     toggleMediaPlayPause() {
       void dispatchHypr('media_play_pause');
+    },
+    toggleMic() {
+      toggleMicFn?.();
+    },
+    isMicRecording() {
+      return virtualMic.isActive();
+    },
+    sendEnter() {
+      if (displayMode === 'dual') {
+        void dispatchHypr('send_key', 'Return');
+      } else {
+        sendVncKey(0xff0d, 'Enter', 'Return');
+      }
+      showToast('Enter ↵');
     },
     updateWorkspaces(activeId, list, dualActive, nextLaptopWs, nextLaptopTitle, nextPhoneTitle) {
       applyHyprState(activeId, list, dualActive, nextLaptopWs, nextLaptopTitle, nextPhoneTitle);

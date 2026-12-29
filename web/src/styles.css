@@ -761,7 +761,7 @@ body.kbd-open .sc-toggle-btn {
 
 .popover-presets .popover-item {
   text-align: center;
-  padding: 0 4px;
+  padding: 4px 4px;
   font-size: 11.5px;
   min-height: 34px;
 }
@@ -769,13 +769,14 @@ body.kbd-open .sc-toggle-btn {
 .popover-item {
   width: 100%;
   min-height: 38px;
-  padding: 0 10px;
+  padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
   font-family: var(--mono);
   font-size: 12.5px;
+  line-height: 1.25;
   text-align: left;
   cursor: pointer;
 }
@@ -1520,6 +1521,8 @@ body.force-landscape .remote-strip {
 .remote-strip-title {
   flex: 1;
   min-width: 0;
+  min-height: 28px;
+  line-height: 28px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1530,7 +1533,7 @@ body.force-landscape .remote-strip {
   font-family: var(--sans);
   font-size: 12px;
   font-weight: 500;
-  padding: 4px 2px;
+  padding: 0 2px;
   cursor: pointer;
 }
 
@@ -2192,7 +2195,9 @@ body.cinema-mode .vnc-canvas-host.fill-mode canvas {
     font-size: 11.5px;
   }
   #top-context {
+    min-width: 28px;
     max-width: 58px;
+    flex-shrink: 0;
     font-size: 11px;
   }
   .screen-ws-row .btn.sm {
@@ -2257,6 +2262,3 @@ body.force-landscape .laptop-kbd.term-kbd .lk-key.fn {
     font-size: 12px;
   }
 }
-
-
-
